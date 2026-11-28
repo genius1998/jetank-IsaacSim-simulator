@@ -1,0 +1,29 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+    - Class: rviz_default_plugins/RobotModel
+      Name: RobotModel
+      Enabled: true
+      Description Topic:
+        Value: /robot_description
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: false
+    - Class: rviz_default_plugins/Image
+      Name: Fisheye
+      Enabled: true
+      Topic:
+        Value: /jetank/camera/image_raw
+        Reliability Policy: Best Effort
+  Global Options:
+    Fixed Frame: odom
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.0

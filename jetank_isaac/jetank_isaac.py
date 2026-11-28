@@ -1,0 +1,772 @@
+"""JETANK on the SSAFY mat in NVIDIA Isaac Sim 5.1 (Windows, pip 설치판).
+
+Gazebo 패키지(jetank_gazebo)의 URDF, 메시, 매트 텍스처, 그리고 파이썬 로직(urdf_kin IK, fisheye 변환,
+road_following 추론/조향)을 그대로 가져와서 같은 시나리오를 Isaac 에서 돌린다.
+
+  python jetank_isaac.py --scenario road --record videos/isaac_road.mp4
+  python jetank_isaac.py --scenario pick --record videos/isaac_pick.mp4
+  python jetank_isaac.py --scenario road --model jetank_models/best_steering_model_xy_test.pth
+
+venv 의 python 으로 실행: %USERPROFILE%\\isaacsim_venv\\Scripts\\python.exe
+"""
+import argparse
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PKG_DEFAULT = os.path.join(os.path.dirname(HERE), 'jetank_gazebo', 'jetank_gazebo')
+
+ap = argparse.ArgumentParser()
+ap.add_argument('--scenario', choices=['road', 'pick', 'teleop'], default='road')
+ap.add_argument('--port', type=int, default=8899, help='teleop 웹 UI 포트 (127.0.0.1 전용)')
+ap.add_argument('--main_res', type=int, nargs=2, default=[1280, 720], help='3인칭 카메라 렌더 해상도 (낮추면 GPU 부담 감소)')
+ap.add_argument('--no_onboard', type=int, default=0, help='1 = 로봇 카메라 렌더 끔 (teleop 전용, GPU 부담 감소)')
+ap.add_argument('--stream_w', type=int, default=960, help='teleop 스트림 가로 해상도')
+ap.add_argument('--pkg', default=PKG_DEFAULT, help='jetank_gazebo 패키지 폴더')
+ap.add_argument('--model', default='', help='best_steering_model_xy_test.pth (없으면 OpenCV 선 추종으로 대체)')
+ap.add_argument('--record', default='', help='MP4 저장 경로 (H.264 yuv420p)')
+ap.add_argument('--duration', type=float, default=0.0, help='시뮬레이션 초 (0 = 시나리오 기본값)')
+ap.add_argument('--headless', action='store_true')
+ap.add_argument('--speed_gain', type=float, default=0.2)
+ap.add_argument('--steering_gain', type=float, default=0.2)
+ap.add_argument('--steering_dgain', type=float, default=0.0)
+ap.add_argument('--steering_bias', type=float, default=0.0)
+ap.add_argument('--max_wheel_speed', type=float, default=0.4)
+ap.add_argument('--camera_tilt', type=float, default=0.35, help='rad, + 가 아래 (0.35 = 실제 약 30도 아래)')
+ap.add_argument('--mat', type=float, default=1.4)
+ap.add_argument('--kp_arm', type=float, default=200.0)
+ap.add_argument('--max_effort', type=float, default=20.0)
+ap.add_argument('--loops', type=int, default=1)
+ap.add_argument('--kd_arm', type=float, default=5.0)
+ap.add_argument('--kp_grip', type=float, default=60.0)
+ap.add_argument('--kd_grip', type=float, default=1.0)
+ap.add_argument('--collision', choices=['decomp', 'hull'], default='decomp',
+                help='팔/그리퍼 STL 충돌: decomp = 볼록 분해(실물 형상에 가까움), hull = 예전 방식(볼록 껍질 1개)')
+ap.add_argument('--pads', choices=['none', 'urdf'], default='none',
+                help='손가락 끝 마찰 패드 상자: none = 끄고 손가락 메시 자체에 마찰 2.0, urdf = 예전 30x6x48mm 패드')
+ap.add_argument('--cube_size', type=float, default=0.03)
+ap.add_argument('--cube_dx', type=float, default=0.0, help='큐브를 기본 집기 위치에서 x 로 옮김 (m)')
+ap.add_argument('--cube_dy', type=float, default=0.0)
+ap.add_argument('--grasp_z', type=float, default=0.033, help='집을 때 그리퍼 목표 높이 (m)')
+ap.add_argument('--walls_gap', type=float, default=0.0, help='>0 이면 큐브 앞뒤로 고정 벽 (안쪽 간격 m)')
+ap.add_argument('--walls_h', type=float, default=0.012, help='벽 높이 (m)')
+ap.add_argument('--cam', choices=['default', 'closeup'], default='default')
+ap.add_argument('--cam_off', type=float, nargs=3, default=[0.11, -0.13, 0.05])
+ap.add_argument('--show_pads', type=int, default=0, help='1 = 패드 충돌 상자를 빨간 반투명 없이 보이게 (검증 영상용)')
+ap.add_argument('--label', default='', help='영상 제목 뒤에 붙일 글')
+ap.add_argument('--mass_fix', type=int, default=1, help='1 = 관성 없는 더미 링크 기본 1 kg 을 1 g 으로 (총 ~2.1 kg)')
+ap.add_argument('--decomp_hulls', type=int, default=32, help='볼록 분해 최대 조각 수')
+ap.add_argument('--dump_collision', default='', help='폴더: 충돌 형상 표/이미지만 저장하고 종료 (시뮬 동작 변화 없음)')
+args = ap.parse_args()
+
+from isaacsim import SimulationApp  # noqa: E402
+
+# NVIDIA 드라이버 610.x + Isaac Sim 5.1 은 Vulkan RTX 백엔드(rtx.scenedb)에서 시작하자마자 죽는다
+# (isaac-sim/IsaacSim#912). D3D12 백엔드로 강제하면 정상 동작.
+app = SimulationApp({'headless': args.headless, 'width': 1280, 'height': 720, 'anti_aliasing': 3,
+                     'extra_args': ['--/app/vulkan=false']})
+
+import numpy as np  # noqa: E402
+import omni.kit.commands  # noqa: E402
+import omni.usd  # noqa: E402
+from isaacsim.core.api import World  # noqa: E402
+from isaacsim.core.api.materials import PhysicsMaterial  # noqa: E402
+from isaacsim.core.api.objects import DynamicCuboid, GroundPlane  # noqa: E402
+from isaacsim.core.prims import SingleArticulation  # noqa: E402
+from isaacsim.core.utils.extensions import enable_extension  # noqa: E402
+from isaacsim.core.utils.types import ArticulationAction  # noqa: E402
+from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade  # noqa: E402
+
+enable_extension('isaacsim.asset.importer.urdf')
+enable_extension('isaacsim.sensors.camera')
+app.update()
+from isaacsim.sensors.camera import Camera  # noqa: E402
+
+sys.path.insert(0, args.pkg)
+from jetank_gazebo.fisheye import apply_map, build_map  # noqa: E402
+from jetank_gazebo.urdf_kin import ArmIK, Urdf  # noqa: E402
+
+PIN_W, PIN_H, HFOV = 800, 600, 2.7077  # Gazebo 와 같은 광각 핀홀 -> fisheye.py 로 160도 어안
+FPS = 30.0
+GRIP_JOINTS = ['gripper_joint', 'gripper_right_1_joint', 'gripper_left_2_joint', 'gripper_right_2_joint']
+GRIPPER_OPEN = 0.785
+YAW_AXIS_X = 0.0445
+
+
+# ---------------------------------------------------------------- 장면
+def make_urdf():
+    src = open(os.path.join(args.pkg, 'urdf', 'jetank_gazebo.urdf'), encoding='utf-8').read()
+    mesh_dir = os.path.join(args.pkg, 'meshes').replace('\\', '/')
+    out = src.replace('package://jetank_gazebo/meshes/', mesh_dir + '/')
+    d = os.path.join(tempfile.gettempdir(), f'jetank_isaac_{os.getpid()}')  # 동시 실행 시 메시 변환 폴더 충돌 방지
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, 'jetank_isaac.urdf')
+    open(path, 'w', encoding='utf-8').write(out)
+    return path, src
+
+
+def import_robot(urdf_path):
+    _, cfg = omni.kit.commands.execute('URDFCreateImportConfig')
+    cfg.merge_fixed_joints = False
+    cfg.convex_decomp = False
+    cfg.fix_base = False
+    cfg.import_inertia_tensor = True
+    cfg.self_collision = False
+    cfg.create_physics_scene = False
+    cfg.make_default_prim = False
+    cfg.distance_scale = 1.0
+    cfg.density = 0.0
+    try:
+        from isaacsim.asset.importer.urdf._urdf import UrdfJointTargetType
+        cfg.default_drive_type = UrdfJointTargetType.JOINT_DRIVE_POSITION
+    except Exception:
+        pass
+    ok, prim_path = omni.kit.commands.execute('URDFParseAndImportFile', urdf_path=urdf_path, import_config=cfg,
+                                              get_articulation_root=True)
+    if not ok:
+        raise RuntimeError('URDF import 실패')
+    return prim_path
+
+
+DECOMP_LINKS = ('ARM_LOWER', 'ARM_MIDDLE', 'ARM_UPPER', 'SERVO_LOWER', 'SERVO_UPPER', 'CAM_HOLDER', 'BEARING',
+                'GRIPPER_BASE', 'GRIPPER_L1', 'GRIPPER_R1', 'GRIPPER_L2', 'GRIPPER_R2')
+DUMMY_LINKS = ('base_footprint', 'base_link', 'camera_link', 'camera_optical_frame')
+
+
+def tune_collision_and_mass(stage, root):
+    """--collision decomp: 팔/그리퍼 STL 충돌을 볼록 분해로 (패드 상자는 그대로).
+    --mass_fix 1: URDF 에 inertial 이 없어 Isaac 이 1 kg 씩 넣은 더미 링크를 1 g 으로."""
+    from pxr import Usd, PhysxSchema
+    if args.collision == 'decomp':
+        # 충돌 메시가 instanceable 프로토타입 안에 있어 직접 못 고치므로 인스턴싱을 푼다
+        for p in list(Usd.PrimRange(stage.GetPrimAtPath(root))):
+            if p.IsInstance():
+                p.SetInstanceable(False)
+        n = 0
+        for p in Usd.PrimRange(stage.GetPrimAtPath(root)):
+            if not p.HasAPI(UsdPhysics.MeshCollisionAPI):
+                continue
+            anc, link = p.GetParent(), None
+            while anc and not anc.IsPseudoRoot():
+                if anc.GetName() in DECOMP_LINKS:
+                    link = anc.GetName()
+                    break
+                anc = anc.GetParent()
+            if link is None:
+                continue
+            UsdPhysics.MeshCollisionAPI(p).GetApproximationAttr().Set('convexDecomposition')
+            d = PhysxSchema.PhysxConvexDecompositionCollisionAPI.Apply(p)
+            d.CreateMaxConvexHullsAttr().Set(args.decomp_hulls)
+            d.CreateHullVertexLimitAttr().Set(64)
+            d.CreateVoxelResolutionAttr().Set(500000)
+            d.CreateMinThicknessAttr().Set(0.001)
+            d.CreateErrorPercentageAttr().Set(2.0)
+            d.CreateShrinkWrapAttr().Set(True)
+            n += 1
+        print(f'[isaac] collision=convexDecomposition on {n} meshes (max {args.decomp_hulls} hulls)', flush=True)
+    else:
+        print('[isaac] collision=convexHull (old)', flush=True)
+    if args.pads == 'none':
+        n = 0
+        for p in Usd.PrimRange(stage.GetPrimAtPath(root)):
+            if p.GetTypeName() == 'Cube' and p.HasAPI(UsdPhysics.CollisionAPI):
+                anc = p.GetParent()
+                while anc and not anc.IsPseudoRoot() and anc.GetName() not in ('GRIPPER_L2', 'GRIPPER_R2'):
+                    anc = anc.GetParent()
+                if anc and anc.GetName() in ('GRIPPER_L2', 'GRIPPER_R2'):
+                    UsdPhysics.CollisionAPI(p).GetCollisionEnabledAttr().Set(False)
+                    UsdGeom.Imageable(p).MakeInvisible()
+                    n += 1
+        print(f'[isaac] finger pads off ({n} boxes), friction on finger mesh', flush=True)
+    elif args.show_pads:
+        for p in Usd.PrimRange(stage.GetPrimAtPath(root)):
+            if p.GetTypeName() == 'Cube' and p.HasAPI(UsdPhysics.CollisionAPI) and 'GRIPPER' in p.GetPath().pathString:
+                # 충돌 prim 자체는 숨김(guide) 계층 아래라 렌더 안 됨 -> 링크 바로 아래 같은 위치·크기의 빨간 시각용 상자를 만든다
+                link = p.GetParent()
+                while link and not link.HasAPI(UsdPhysics.RigidBodyAPI):
+                    link = link.GetParent()
+                tc = Usd.TimeCode.Default()
+                rel = UsdGeom.Xformable(p).ComputeLocalToWorldTransform(tc) * \
+                    UsdGeom.Xformable(link).ComputeLocalToWorldTransform(tc).GetInverse()
+                vis = UsdGeom.Cube.Define(stage, link.GetPath().AppendChild('pad_vis'))
+                vis.CreateSizeAttr().Set(UsdGeom.Cube(p).GetSizeAttr().Get())
+                vis.AddTransformOp().Set(rel)
+                vis.CreateDisplayColorAttr().Set([Gf.Vec3f(0.95, 0.12, 0.08)])
+                print('[isaac] pad shown', p.GetPath(), flush=True)
+    if args.mass_fix:
+        for p in Usd.PrimRange(stage.GetPrimAtPath(root)):
+            if p.GetName() in DUMMY_LINKS and p.HasAPI(UsdPhysics.RigidBodyAPI):
+                m = UsdPhysics.MassAPI.Apply(p)
+                m.CreateMassAttr().Set(0.001)
+                m.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(1e-7, 1e-7, 1e-7))
+        print('[isaac] dummy link mass 1 kg -> 1 g', flush=True)
+
+
+def find_prim(stage, root, name):
+    for p in stage.Traverse():
+        sp = p.GetPath().pathString
+        if sp.startswith(root) and p.GetName() == name:
+            return sp
+    return None
+
+
+def textured_mat(stage, size):
+    path = '/World/ssafy_mat'
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    h = size / 2
+    mesh.CreatePointsAttr([(-h, -h, 0.0008), (h, -h, 0.0008), (h, h, 0.0008), (-h, h, 0.0008)])
+    mesh.CreateFaceVertexCountsAttr([4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    mesh.CreateNormalsAttr([(0, 0, 1)] * 4)
+    st = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar('st', Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    st.Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+    mat = UsdShade.Material.Define(stage, path + '_material')
+    sh = UsdShade.Shader.Define(stage, path + '_material/shader')
+    sh.CreateIdAttr('UsdPreviewSurface')
+    sh.CreateInput('roughness', Sdf.ValueTypeNames.Float).Set(0.8)
+    tex = UsdShade.Shader.Define(stage, path + '_material/tex')
+    tex.CreateIdAttr('UsdUVTexture')
+    tex.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(
+        os.path.join(args.pkg, 'models', 'ssafy_mat', 'materials', 'ssafy_mat.png').replace('\\', '/'))
+    reader = UsdShade.Shader.Define(stage, path + '_material/st')
+    reader.CreateIdAttr('UsdPrimvarReader_float2')
+    reader.CreateInput('varname', Sdf.ValueTypeNames.Token).Set('st')
+    tex.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), 'result')
+    sh.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).ConnectToSource(tex.ConnectableAPI(), 'rgb')
+    mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), 'surface')
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
+
+
+def bind_physics_material(stage, prim_path, mat):
+    from pxr import Usd
+    for q in Usd.PrimRange(stage.GetPrimAtPath(prim_path)):  # 링크 아래 모든 충돌 prim (깊이 무관)
+            if q.HasAPI(UsdPhysics.CollisionAPI) and not q.IsInstanceProxy():
+                UsdShade.MaterialBindingAPI.Apply(q).Bind(
+                    UsdShade.Material(stage.GetPrimAtPath(mat.prim_path)), UsdShade.Tokens.weakerThanDescendants, 'physics')
+
+
+def look_at_quat(eye, target):
+    """USD 카메라(-Z 가 앞, +Y 가 위) 가 eye 에서 target 을 보게 하는 world 쿼터니언 (w,x,y,z)."""
+    f = np.asarray(target, float) - np.asarray(eye, float)
+    f /= np.linalg.norm(f)
+    r = np.cross(f, [0, 0, 1.0])
+    r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    R = np.stack([r, u, -f], axis=1)
+    return mat_to_quat(R)
+
+
+def mat_to_quat(R):
+    w = math.sqrt(max(0.0, 1 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    x = math.copysign(math.sqrt(max(0.0, 1 + R[0, 0] - R[1, 1] - R[2, 2])) / 2, R[2, 1] - R[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] + R[1, 1] - R[2, 2])) / 2, R[0, 2] - R[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] - R[1, 1] + R[2, 2])) / 2, R[1, 0] - R[0, 1])
+    return np.array([w, x, y, z])
+
+
+def usd_camera(stage, path, pos, quat_wxyz):
+    """USD 규약(-Z 앞, +Y 위) 카메라 prim 을 부모 기준 pos/quat 로 만든다."""
+    cam = UsdGeom.Camera.Define(stage, path)
+    x = UsdGeom.Xformable(cam.GetPrim())
+    x.ClearXformOpOrder()
+    x.AddTranslateOp().Set(Gf.Vec3d(*map(float, pos)))
+    w, qx, qy, qz = map(float, quat_wxyz)
+    x.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Quatd(w, qx, qy, qz))
+    return cam
+
+
+def set_pinhole(cam_prim, hfov, w, h, near=0.01, far=30.0):
+    c = UsdGeom.Camera(cam_prim)
+    ap_h = 20.955
+    c.GetHorizontalApertureAttr().Set(ap_h)
+    c.GetVerticalApertureAttr().Set(ap_h * h / w)
+    c.GetFocalLengthAttr().Set(ap_h / (2 * math.tan(hfov / 2)))
+    c.GetClippingRangeAttr().Set(Gf.Vec2f(near, far))
+
+
+# ---------------------------------------------------------------- 녹화
+class Mp4Writer:
+    def __init__(self, path, w, h, fps):
+        ff = shutil.which('ffmpeg')
+        if ff is None:
+            try:
+                import imageio_ffmpeg
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+            except ImportError:
+                raise RuntimeError('ffmpeg 가 없습니다: pip install imageio-ffmpeg')
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.w, self.h = w - w % 2, h - h % 2
+        self.p = subprocess.Popen([ff, '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+                                   '-s', f'{self.w}x{self.h}', '-r', f'{fps:g}', '-i', '-', '-c:v', 'libx264',
+                                   '-preset', 'medium', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high',
+                                   '-level', '4.1', '-movflags', '+faststart', path], stdin=subprocess.PIPE)
+        self.path, self.n = path, 0
+
+    def write(self, bgr):
+        self.p.stdin.write(np.ascontiguousarray(bgr[:self.h, :self.w]).tobytes())
+        self.n += 1
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait()
+        print(f'[record] {self.path}: {self.n} frames, {os.path.getsize(self.path) / 1e6:.1f} MB', flush=True)
+
+
+def compose(main_bgr, inset_bgr, title, t):
+    import cv2
+    f = main_bgr.copy()
+    h, w = f.shape[:2]
+    if inset_bgr is not None:
+        s, m = int(h * 0.42), 12
+        f[m:m + s, w - s - m:w - m] = cv2.resize(inset_bgr, (s, s))
+        cv2.rectangle(f, (w - s - m - 2, m - 2), (w - m + 1, m + s + 1), (255, 255, 255), 2)
+        cv2.putText(f, 'onboard camera 224x224 BGR', (w - s - m, m + s + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (20, 20, 20), 4, cv2.LINE_AA)
+        cv2.putText(f, 'onboard camera 224x224 BGR', (w - s - m, m + s + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (255, 255, 255), 2, cv2.LINE_AA)
+    txt = f'{title}   t={t:5.1f}s'
+    cv2.putText(f, txt, (16, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 20, 20), 4, cv2.LINE_AA)
+    cv2.putText(f, txt, (16, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    return f
+
+
+def rgba_to_bgr(a):
+    if a is None or a.size == 0:
+        return None
+    return np.ascontiguousarray(a[:, :, :3][:, :, ::-1])
+
+
+# ---------------------------------------------------------------- 메인
+def main():
+    world = World(stage_units_in_meters=1.0, physics_dt=1.0 / 240.0, rendering_dt=1.0 / FPS)
+    stage = omni.usd.get_context().get_stage()
+    GroundPlane('/World/ground', size=20.0, color=np.array([0.17, 0.3, 0.2]),
+                physics_material=PhysicsMaterial('/World/pm_floor', static_friction=0.8, dynamic_friction=0.8))
+    textured_mat(stage, args.mat)
+    # 조명
+    from pxr import UsdLux
+    dome = UsdLux.DomeLight.Define(stage, '/World/dome')
+    dome.CreateIntensityAttr(900)
+    sun = UsdLux.DistantLight.Define(stage, '/World/sun')
+    sun.CreateIntensityAttr(2500)
+    UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-35, 15, 0))
+
+    urdf_path, urdf_text = make_urdf()
+    robot_path = import_robot(urdf_path)
+    print('[isaac] robot prim', robot_path, flush=True)
+    root = '/' + robot_path.strip('/').split('/')[0] if robot_path.count('/') > 1 else robot_path
+
+    tune_collision_and_mass(stage, root)
+
+    # 시작 자세 (Gazebo launch 와 같은 기본값)
+    if args.scenario == 'road':
+        sx, sy, syaw = (0.155 - 0.5) * args.mat, 0.0, math.pi / 2
+    else:
+        sx, sy, syaw = 0.0, -0.15, 0.0
+    robot = world.scene.add(SingleArticulation(robot_path, name='jetank',
+                                               position=np.array([sx, sy, 0.002]),
+                                               orientation=np.array([math.cos(syaw / 2), 0, 0, math.sin(syaw / 2)])))
+
+    # 마찰: 바퀴 0 (차체는 Gazebo 처럼 평면 속도로 직접 움직임), 그리퍼 패드 2.0
+    slick = PhysicsMaterial('/World/pm_slick', static_friction=0.0, dynamic_friction=0.0)
+    pad = PhysicsMaterial('/World/pm_pad', static_friction=2.0, dynamic_friction=2.0)
+    for ln in (('DRIVER_WHEEL_L', 'DRIVER_WHEEL_R', 'FREE_WHEEL_L', 'FREE_WHEEL_R') if args.scenario in ('road', 'teleop') else ()):  # 차체는 속도로 직접 움직이므로 바퀴 마찰 0 (마찰이 있으면 회전 시 바퀴가 걸려 넘어짐)
+        p = find_prim(stage, root, ln)
+        if p:
+            bind_physics_material(stage, p, slick)
+    for ln in ('GRIPPER_L1', 'GRIPPER_R1', 'GRIPPER_L2', 'GRIPPER_R2'):
+        p = find_prim(stage, root, ln)
+        if p:
+            bind_physics_material(stage, p, pad)
+
+    # 온보드 카메라: camera_link 의 +X 방향 (Gazebo 센서와 같음)
+    cam_link = find_prim(stage, root, 'camera_link')
+    if cam_link is None:
+        raise RuntimeError('camera_link prim 을 찾지 못함')
+    R = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], float)  # USD cam 축(x,y,z) 을 link 좌표로: -Y, +Z, -X
+    # Camera() 의 position/orientation 은 'world' 축 규약이라 헷갈리므로 USD 카메라 prim 을 직접 만들고 감싼다
+    usd_camera(stage, cam_link + '/imx219', (0, 0, 0), mat_to_quat(R))
+    set_pinhole(stage.GetPrimAtPath(cam_link + '/imx219'), HFOV, PIN_W, PIN_H)
+    if args.no_onboard and args.scenario == 'teleop':
+        class _NoCam:
+            def initialize(self):
+                pass
+
+            def get_rgba(self):
+                return None
+        onboard = _NoCam()
+    else:
+        onboard = Camera(prim_path=cam_link + '/imx219', resolution=(PIN_W, PIN_H))
+
+    # 3인칭 녹화 카메라 (Gazebo record.launch 와 같은 위치)
+    if args.scenario == 'road':
+        eye, target, vfov = (0.0, -1.55, 1.35), (0.0, 0.0, 0.0), 1.0
+    else:
+        eye, target, vfov = (0.85, -0.72, 0.50), (0.06, -0.10, 0.10), 0.8  # (hfov) Gazebo pick 카메라와 같음
+        if args.cam == 'closeup':  # 집는 순간 손가락 끝 근접 (큐브 기준)
+            c = np.array([sx + 0.20 + args.cube_dx, sy + args.cube_dy, 0.035])
+            eye, target, vfov = tuple(c + np.array(args.cam_off)), tuple(c), 0.75
+    usd_camera(stage, '/World/video_cam', eye, look_at_quat(eye, target))
+    MW, MH = args.main_res
+    set_pinhole(stage.GetPrimAtPath('/World/video_cam'), vfov, MW, MH)
+    video_cam = Camera(prim_path='/World/video_cam', resolution=(MW, MH))
+
+    cube = None
+    if args.scenario in ('pick', 'teleop'):
+        cs = args.cube_size
+        cx, cy = sx + 0.20 + args.cube_dx, sy + args.cube_dy
+        cube = world.scene.add(DynamicCuboid('/World/pick_cube', name='pick_cube', size=cs, mass=0.02,
+                                             position=np.array([cx, cy, cs / 2 + 0.002]),
+                                             color=np.array([0.9, 0.1, 0.1]),
+                                             physics_material=PhysicsMaterial('/World/pm_cube', static_friction=2.0,
+                                                                              dynamic_friction=2.0)))
+        if args.walls_gap > 0:  # 큐브 앞뒤(x)로 고정 벽 2개: 안쪽 면 사이 간격 = walls_gap
+            from isaacsim.core.api.objects import FixedCuboid
+            for k, sgn in enumerate((-1, 1)):
+                world.scene.add(FixedCuboid(f'/World/wall{k}', name=f'wall{k}',
+                                            position=np.array([cx + sgn * (args.walls_gap / 2 + 0.005), cy, args.walls_h / 2 + 0.001]),
+                                            scale=np.array([0.01, 0.09, args.walls_h]), size=1.0,
+                                            color=np.array([0.25, 0.45, 0.85])))
+            print(f'[isaac] walls gap {args.walls_gap * 1000:.1f} mm', flush=True)
+
+    from pxr import PhysxSchema
+    # 관절 드라이브를 USD 에 직접 설정 (각도 드라이브 단위: stiffness Nm/deg, damping Nm·s/deg)
+    d2r = math.pi / 180.0
+    for p in stage.Traverse():
+        if not p.GetPath().pathString.startswith(root) or not p.IsA(UsdPhysics.RevoluteJoint):
+            continue
+        jn = p.GetName()
+        drive = UsdPhysics.DriveAPI.Apply(p, 'angular')
+        if 'wheel' in jn:
+            kp, kd, eff = 0.0, 0.0, 1.0
+        elif jn.startswith('gripper'):
+            kp, kd, eff = args.kp_grip, args.kd_grip, args.max_effort / 4
+        else:
+            kp, kd, eff = args.kp_arm, args.kd_arm, args.max_effort
+        drive.CreateTypeAttr('force')
+        drive.CreateStiffnessAttr().Set(kp * d2r)
+        drive.CreateDampingAttr().Set(kd * d2r)
+        drive.CreateMaxForceAttr().Set(eff)
+    for p in stage.Traverse():
+        if p.GetPath().pathString.startswith(root) and p.HasAPI(UsdPhysics.ArticulationRootAPI):
+            PhysxSchema.PhysxArticulationAPI.Apply(p).CreateEnabledSelfCollisionsAttr(False)
+            print('[isaac] self collision off at', p.GetPath(), flush=True)
+
+    world.reset()
+    onboard.initialize()
+    video_cam.initialize()
+    robot.initialize()
+
+    # Gazebo(self_collide=false) 와 같게: 팔 링크끼리/카메라 홀더와 부딪혀 관절이 막히는 것 방지
+    try:
+        robot.set_enabled_self_collisions(False)
+    except Exception as e:  # pragma: no cover
+        print('[isaac] self collision off 실패', e, flush=True)
+    names = list(robot.dof_names)
+    print('[isaac] dofs', names, flush=True)
+    idx = {n: i for i, n in enumerate(names)}
+    view = robot._articulation_view
+    g = view.get_gains()
+    print('[isaac] gains (kp, kd) after USD drive setup', {n: (round(float(np.array(g[0]).reshape(-1)[idx[n]]), 3), round(float(np.array(g[1]).reshape(-1)[idx[n]]), 3)) for n in names}, flush=True)
+    print('[isaac] max efforts', np.round(np.array(view.get_max_efforts()).reshape(-1), 2).tolist(), flush=True)
+
+    ik = ArmIK(Urdf(urdf_text))
+    targets = {n: 0.0 for n in names if 'wheel' not in n}
+    targets['camera_tilt_joint'] = args.camera_tilt
+
+    def send():
+        ji = np.array([idx[n] for n in targets])
+        robot.apply_action(ArticulationAction(joint_positions=np.array([targets[n] for n in targets]), joint_indices=ji))
+
+    if args.dump_collision:
+        from collision_dump import dump_collision
+        dump_collision(args.dump_collision, stage, root, world, robot, targets, send, idx, GRIP_JOINTS,
+                       GRIPPER_OPEN, Camera, usd_camera, look_at_quat, set_pinhole, rgba_to_bgr, urdf_text,
+                       dec_hulls=args.decomp_hulls)
+        app.close()
+        return
+
+    def drive(v, w):
+        pos, quat = robot.get_world_pose()
+        yaw = 2 * math.atan2(quat[3], quat[0])
+        lv = robot.get_linear_velocity()
+        robot.set_linear_velocity(np.array([v * math.cos(yaw), v * math.sin(yaw), lv[2]]))
+        av = robot.get_angular_velocity()
+        robot.set_angular_velocity(np.array([av[0], av[1], w]))
+
+    maps = build_map(PIN_W, PIN_H, 224, 224, 160.0)
+    writer = Mp4Writer(args.record, 1280, 720, FPS) if args.record else None
+    title = 'JETANK road following (Isaac Sim)' if args.scenario == 'road' else 'JETANK pick and place (Isaac Sim)'
+    if args.label:
+        title = args.label
+    duration = args.duration or {'road': 60.0, 'pick': 75.0, 'teleop': 1e9}[args.scenario]
+    srv = None
+    if args.scenario == 'teleop':
+        import time as _time
+        import cv2
+        from teleop_server import TeleopServer, servo_to_joints, SIGN as SERVO_SIGN
+        from jetank_gazebo.road_following import motors_to_twist
+        srv = TeleopServer('127.0.0.1', args.port)
+        from teleop_data import Dataset, DataRoutes
+        dataset = Dataset(srv.frames)
+        srv.routes.append(DataRoutes(dataset))
+        from teleop_learn import TrainManager, Inferencer, LearnRoutes
+        inferencer = Inferencer(srv.frames)
+        srv.routes.append(LearnRoutes(TrainManager(), inferencer, srv.ctl))
+        from teleop_arm import ArmRoutes
+        arm_cache = np.zeros(3)  # 메인 루프가 갱신하는 팔 관절각 (HTTP 스레드에서 읽음)
+        from teleop_scene import SceneTools, SceneRoutes
+
+        def tool_world():
+            p, qq = robot.get_world_pose()
+            w_, x_, y_, z_ = map(float, qq)
+            yw = math.atan2(2 * (w_ * z_ + x_ * y_), 1 - 2 * (y_ * y_ + z_ * z_))
+            tb = ik.tool(arm_cache)
+            return np.array([p[0] + tb[0] * math.cos(yw) - tb[1] * math.sin(yw),
+                             p[1] + tb[0] * math.sin(yw) + tb[1] * math.cos(yw), p[2] + tb[2]])
+        mat_png = os.path.join(args.pkg, 'models', 'ssafy_mat', 'materials', 'ssafy_mat.png')
+        scene = SceneTools(stage, world, robot, usd_camera, look_at_quat, mat_png, cam_link, tool_world)
+        srv.routes.append(SceneRoutes(scene))
+        fixed_eye, fixed_target = eye, target
+        last_view = 'fixed'
+        srv.routes.append(ArmRoutes(ik, srv.ctl, SERVO_SIGN, YAW_AXIS_X, lambda: arm_cache.copy()))
+
+        class OnboardRoutes:
+            """웹 버튼으로 로봇 카메라 렌더링 켜기/끄기 (GET/POST /onboard {on}). 실제 전환은 메인 루프에서."""
+            def __init__(self, available):
+                self.available, self.want = available, available
+
+            def get(self, h):
+                if h.path.startswith('/onboard'):
+                    h._json({'on': self.want, 'available': self.available})
+                    return True
+                return False
+
+            def post(self, h, b):
+                if h.path == '/onboard' and isinstance(b, dict):
+                    if self.available:
+                        self.want = bool(b.get('on'))
+                    h._json({'on': self.want, 'available': self.available})
+                    return True
+                return False
+
+        onboard_rt = OnboardRoutes(not args.no_onboard)  # --no_onboard 1 로 시작하면 카메라 자체가 없어 켤 수 없음
+        onboard_on = onboard_rt.want
+        srv.routes.append(onboard_rt)
+
+        def set_onboard(on):
+            # 렌더 프로덕트 자체를 멈춰야 GPU 부담이 줄어든다 (pause() 는 데이터 수집만 멈춤)
+            rp = getattr(onboard, '_render_product', None)
+            ht = getattr(rp, 'hydra_texture', None)
+            if ht is not None:
+                ht.set_updates_enabled(on)
+            (onboard.resume if on else onboard.pause)()
+            if not on:
+                srv.frames.raw['onboard'] = None
+            print(f'[teleop] onboard camera {"ON" if on else "OFF"} (render product updates={ht is not None})', flush=True)
+        DRIVE_KEYS = {'w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'}
+        srv.start()
+        targets['camera_tilt_joint'] = 0.0  # HOME = 모든 서보 0°
+        wall0, ctl_t, fps_n, fps_t = _time.time(), -1.0, 0, _time.time()
+        tv, tw, cv, cw = 0.0, 0.0, 0.0, 0.0  # 목표/현재 속도 (모터처럼 가감속 제한)
+        start_pos = np.array([sx, sy, 0.002])
+        start_quat = np.array([math.cos(syaw / 2), 0, 0, math.sin(syaw / 2)])
+
+    follower = None
+    if args.scenario == 'road':
+        from jetank_gazebo import road_following as rfm
+        g = (args.speed_gain, args.steering_gain, args.steering_dgain, args.steering_bias)
+        if args.model and os.path.isfile(args.model):
+            follower = rfm.RoadFollower(args.model, *g)
+            print('[isaac] road following model', args.model, follower.device, flush=True)
+        else:
+            follower = rfm.CvLineFollower(*g)
+            print('[isaac] .pth 없음 -> OpenCV 선 추종으로 대체', flush=True)
+
+    # pick & place 웨이포인트 (jetank_gazebo/pick_place.py 와 같은 값)
+    plan = []
+    if args.scenario == 'pick':
+        r, dr, gz, az, cz = 0.1555, 0.025, args.grasp_z, 0.085, 0.09
+        for i in range(args.loops):
+            a, b = (0.0, 1.2) if i % 2 == 0 else (1.2, 0.0)
+            plan += [('grip', 1.0, 1.0), ('move', (r + dr, a, az)), ('move', (r, a, gz)), ('grip', 0.0, 1.5),
+                     ('move', (r + dr, a, cz)), ('move', (r + dr, b, cz)), ('move', (r, b, gz + 0.004)),
+                     ('grip', 1.0, 1.0), ('move', (r + dr, b, az))]
+        plan += [('move', (0.20, 0.0, 0.20))]
+    arm_q = np.zeros(3)
+    goal_q, step_i, wait_until = None, 0, 0.0
+    joint_speed = 1.2
+
+    # 렌더러 워밍업 (첫 프레임 노이즈 방지)
+    for _ in range(int(FPS)):
+        send()
+        drive(0.0, 0.0)
+        world.step(render=True)
+    t, frame_i = 0.0, 0
+    while app.is_running() and t < duration:
+        # ---- 제어
+        send()
+        if args.scenario == 'road' and t > 3.0:
+            bgr = rgba_to_bgr(onboard.get_rgba())
+            if bgr is not None and bgr.shape[0] == PIN_H:
+                fish = np.ascontiguousarray(apply_map(bgr, maps))
+                _, _, left, right = follower.step(fish)
+                v, w = rfm.motors_to_twist(left, right, args.max_wheel_speed, 0.12)
+                drive(v, w)
+        elif args.scenario == 'teleop':
+            if t - ctl_t >= 0.05 - 1e-6:  # 20 Hz 컨트롤러 (실제 로봇과 같음)
+                cmd, (left, right) = srv.ctl.step(0.05 if ctl_t < 0 else t - ctl_t)
+                im = inferencer.motors()  # 추론 주행 중이면 모델 출력 (주행 키를 누르면 수동이 우선)
+                if im is not None and not (srv.ctl.keys & DRIVE_KEYS):
+                    left, right = im
+                    with srv.ctl.lock:
+                        srv.ctl.motor = [left, right]
+                ctl_t = t
+                jt = servo_to_joints(cmd, GRIPPER_OPEN)
+                for k in ('arm_yaw_joint', 'arm_shoulder_joint', 'arm_elbow_joint', 'camera_tilt_joint'):
+                    targets[k] = jt[k]
+                for j in GRIP_JOINTS:
+                    targets[j] = jt['grip']
+                tv, tw = motors_to_twist(left, right, args.max_wheel_speed, 0.12)
+            # 가감속 제한: 0.6 m/s², 6 rad/s² (실물 DC 모터처럼 서서히)
+            dv, dw = 0.6 / FPS, 6.0 / FPS
+            cv += max(-dv, min(dv, tv - cv))
+            cw += max(-dw, min(dw, tw - cw))
+            with srv.ctl.lock:
+                req, srv.ctl.reset_req = srv.ctl.reset_req, None
+            if req:
+                pos, quat = robot.get_world_pose()
+                if req == 'here':  # 그 자리(x, y, 방향 유지)에서 똑바로 세움
+                    q = np.array(quat, float)
+                    yaw_now = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
+                    newp = np.array([pos[0], pos[1], 0.01])
+                    newq = np.array([math.cos(yaw_now / 2), 0, 0, math.sin(yaw_now / 2)])
+                else:
+                    newp, newq = start_pos + np.array([0, 0, 0.008]), start_quat
+                robot.set_world_pose(newp, newq)
+                robot.set_linear_velocity(np.zeros(3))
+                robot.set_angular_velocity(np.zeros(3))
+                robot.set_joint_velocities(np.zeros(len(names)))
+                robot.set_joint_positions(np.zeros(len(names)))
+                if req == 'start' and cube is not None:
+                    cube.set_world_pose(np.array([cx, cy, cs / 2 + 0.002]), np.array([1.0, 0, 0, 0]))
+                    cube.set_linear_velocity(np.zeros(3))
+                    cube.set_angular_velocity(np.zeros(3))
+                cv = cw = tv = tw = 0.0
+                print(f'[teleop] reset {req}', flush=True)
+            drive(cv, cw)
+            scene.process()  # 장면 도구 명령 (메인 스레드에서만 USD 변경)
+            cp = scene.camera_pose()
+            vmode = scene.view['mode']
+            if cp is not None:
+                usd_camera(stage, '/World/video_cam', cp[0], look_at_quat(cp[0], cp[1]))
+            elif vmode == 'fixed' and last_view != 'fixed':
+                usd_camera(stage, '/World/video_cam', fixed_eye, look_at_quat(fixed_eye, fixed_target))
+            last_view = vmode
+        else:
+            drive(0.0, 0.0)
+        if args.scenario == 'pick' and step_i >= len(plan) and goal_q is None:
+            # 동작이 끝나면 1.5 초만 더 찍고 종료 (정지 화면 꼬리 방지)
+            if t >= wait_until + 1.5:
+                break
+        if args.scenario == 'pick' and t > 1.0 and step_i < len(plan) and t >= wait_until:
+            kind = plan[step_i][0]
+            if kind == 'grip':
+                for j in GRIP_JOINTS:
+                    targets[j] = plan[step_i][1] * GRIPPER_OPEN
+                wait_until = t + plan[step_i][2]
+                print(f'[pick] t={t:.1f} gripper {plan[step_i][1]}', flush=True)
+                step_i += 1
+            else:
+                if goal_q is None:
+                    rr, yy, zz = plan[step_i][1]
+                    goal_q, err = ik.solve([YAW_AXIS_X + rr * math.cos(yy), rr * math.sin(yy), zz], q0=arm_q)
+                    print(f'[pick] t={t:.1f} move r={rr} yaw={yy} z={zz} err={err * 1000:.1f}mm', flush=True)
+                d = goal_q - arm_q
+                n = np.max(np.abs(d))
+                st = joint_speed / FPS
+                arm_q = goal_q.copy() if n <= st else arm_q + d * st / n
+                if n <= st:
+                    goal_q = None
+                    wait_until = t + 0.8
+                    step_i += 1
+                    if cube is not None:
+                        cp, _ = cube.get_world_pose()
+                        print(f'[pick] step {step_i} done t={t:.1f} cube={np.round(cp, 4).tolist()}', flush=True)
+            for j, q in zip(ArmIK.JOINTS, arm_q):
+                targets[j] = float(q)
+
+        world.step(render=True)
+        t += 1.0 / FPS
+        frame_i += 1
+
+        # ---- teleop: 실시간 속도 맞추기 + 스트림 프레임
+        if srv is not None:
+            tc = _time.time()
+            jp = robot.get_joint_positions()
+            arm_cache[:] = [float(jp[idx[j]]) for j in ArmIK.JOINTS]
+            with srv.ctl.lock:
+                for sid, jn in ((1, 'arm_yaw_joint'), (2, 'arm_shoulder_joint'), (3, 'arm_elbow_joint'),
+                                (5, 'camera_tilt_joint')):
+                    srv.ctl.actual[sid] = SERVO_SIGN.get(sid, 1.0) * math.degrees(float(jp[idx[jn]]))
+                srv.ctl.actual[4] = float(jp[idx['gripper_joint']]) / GRIPPER_OPEN * 90.0 - 90.0
+                pos, q = robot.get_world_pose()
+                srv.ctl.stats['pos'] = [round(float(pos[0]), 3), round(float(pos[1]), 3)]
+                up_z = 1 - 2 * (float(q[1]) ** 2 + float(q[2]) ** 2)  # 차체 z 축의 세계 z 성분
+                srv.ctl.stats['tilt'] = round(math.degrees(math.acos(max(-1.0, min(1.0, up_z)))), 1)
+            if onboard_rt.want != onboard_on:
+                onboard_on = onboard_rt.want
+                set_onboard(onboard_on)
+            srv.ctl.stats['onboard'] = onboard_on
+            main_bgr = rgba_to_bgr(video_cam.get_rgba())
+            on = rgba_to_bgr(onboard.get_rgba()) if onboard_on else None
+            if scene.view['mode'] == 'onboard' and srv.frames.raw.get('onboard') is not None:
+                main_bgr = cv2.resize(srv.frames.raw['onboard'], (MH, MH), interpolation=cv2.INTER_LINEAR)
+                main_bgr = cv2.copyMakeBorder(main_bgr, 0, 0, (MW - MH) // 2, MW - MH - (MW - MH) // 2,
+                                              cv2.BORDER_CONSTANT, value=(0, 0, 0))
+            if main_bgr is not None and main_bgr.shape[0] == MH:
+                sw = min(args.stream_w, MW)
+                small = cv2.resize(main_bgr, (sw, sw * 9 // 16), interpolation=cv2.INTER_AREA)
+                srv.frames.push('main', cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes(), tc)
+            if on is not None and on.shape[0] == PIN_H:
+                fish = np.ascontiguousarray(apply_map(on, maps))
+                srv.frames.raw['onboard'] = fish
+                srv.frames.push('onboard', cv2.imencode('.jpg', fish, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes(), tc)
+            fps_n += 1
+            if tc - fps_t >= 1.0:
+                srv.ctl.stats['fps'] = round(fps_n / (tc - fps_t), 1)
+                fps_n, fps_t = 0, tc
+            lag = (wall0 + t) - _time.time()  # 시뮬이 벽시계보다 빠르면 기다림
+            if lag > 0:
+                _time.sleep(lag)
+            elif lag < -0.5:
+                wall0 -= lag  # 느리면 따라잡지 않고 기준 재설정
+
+        # ---- 녹화
+        if writer is not None:
+            main_bgr = rgba_to_bgr(video_cam.get_rgba())
+            on = rgba_to_bgr(onboard.get_rgba())
+            if main_bgr is not None and main_bgr.shape[0] == 720:
+                inset = np.ascontiguousarray(apply_map(on, maps)) if on is not None and on.shape[0] == PIN_H else None
+                writer.write(compose(main_bgr, inset, title, t))
+        if frame_i % 150 == 0:
+            pos, _ = robot.get_world_pose()
+            extra = ''
+            if cube is not None:
+                cp, _ = cube.get_world_pose()
+                extra = f' cube={np.round(cp, 3).tolist()}'
+            jp = robot.get_joint_positions()
+            dbg = {n: (round(float(jp[idx[n]]), 3), round(targets[n], 3)) for n in ('arm_yaw_joint', 'arm_shoulder_joint', 'arm_elbow_joint', 'camera_tilt_joint', 'gripper_joint')}
+            print(f'[isaac] t={t:.1f} robot={np.round(pos, 3).tolist()}{extra} joints(actual,target)={dbg}', flush=True)
+
+    if writer is not None:
+        writer.close()
+    app.close()
+
+
+if __name__ == '__main__':
+    main()

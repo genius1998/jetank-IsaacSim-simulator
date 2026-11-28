@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<sdf version="1.8">
+  <model name="ssafy_mat">
+    <static>true</static>
+    <link name="link">
+      <visual name="visual">
+        <geometry><mesh><uri>model://ssafy_mat/ssafy_mat.obj</uri><scale>1.4 1.4 1</scale></mesh></geometry>
+      </visual>
+    </link>
+  </model>
+</sdf>
