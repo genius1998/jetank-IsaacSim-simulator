@@ -9,7 +9,17 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 |---|---|
 | ![views](docs/media/free_camera_test.jpg) | ![fisheye](docs/media/camera_fisheye_224.png) |
 
-## 이 브랜치(`feature/cone-avoidance`)에서 추가된 것
+## 이 브랜치(`feature/real-robot-sim`)에서 추가된 것
+
+`feature/cone-avoidance` 위에, **실물 JETANK 와 비슷한 화면·물리 설정**을 더했습니다 → [13장](#13-실물-jetank-와-비슷한-화면물리), 자세히: [docs/REAL_ROBOT_SIM.md](docs/REAL_ROBOT_SIM.md)
+
+![실물처럼 맞춘 시뮬에서 첫 실물 모델 주행](docs/media/real_like_first_model.gif)
+
+- 기준: 실물 사진으로 학습한 첫 모델(`best_steering_model_xy_test.pth`)을 그대로 넣었을 때 실물 영상처럼 도는가
+- 결과: 기존 시뮬 평균 이탈 16 cm (선을 거의 못 읽음) → **4.8 cm, 속도 0.15 에서 한 바퀴 완주**, 0.25 에서 더 흔들림 (실물과 같은 경향)
+- 실행: `powershell -ExecutionPolicy Bypass -File .\run_real_like.ps1 -Record videos\real_like.mp4`
+
+## 이전 브랜치(`feature/cone-avoidance`)에서 추가된 것
 
 | 도로 자율주행 (평균 이탈 17 cm → **0.7 cm**) | 트래픽콘 회피 + 자율주행 (**24바퀴 콘 충돌 0**) |
 |---|---|
@@ -445,6 +455,32 @@ powershell -ExecutionPolicy Bypass -File .\run_cone_avoidance.ps1 -Record videos
 - **모델 3개를 매 프레임 실행**: GPU 에서는 문제없지만 Jetson Nano 에서는 느릴 수 있습니다. 백본(resnet18) 하나에 출력 머리 3개를 붙이고 머리만 따로 학습하거나, TensorRT 로 변환하는 방법이 있습니다.
 - **시뮬 2개 동시 시작 시 충돌**: URDF 메시 변환 폴더가 겹쳐 하나가 죽습니다. 병렬 수집은 60~80초 간격으로 띄우세요.
 - **콘 외 장애물**: 지금은 트래픽콘만 학습했습니다. 웹 UI 장면 도구의 상자·사람 등으로 데이터를 늘리면 일반 장애물로 확장할 수 있습니다.
+
+## 13. 실물 JETANK 와 비슷한 화면·물리
+
+실물 사진 187장(`dataset_xy_test`)과 실물 주행 영상에 맞춰 시뮬레이터의 카메라 화면과 모터·제어 특성을 바꾸는 옵션입니다. 기본값은 기존과 같아서 이전 결과는 그대로 재현됩니다.
+
+| 첫 실물 모델, 55초 | 평균 이탈 | 좌우 크게 꺾는 횟수 | 결과 |
+|---|---|---|---|
+| 기존 화면 + 실물 물리, 속도 0.15 | 16 cm | 20 회/분 | 선을 거의 못 읽음 |
+| **실물 화면 + 실물 물리, 속도 0.15** | **4.8 cm** | 37 회/분 | **한 바퀴 완주** (실물: 46초에 3/4 바퀴) |
+| 실물 화면 + 실물 물리, 속도 0.25 | 5.3 cm | 45 회/분 | 더 흔들림 |
+
+| 옵션 | 값 | 하는 일 |
+|---|---|---|
+| `--look real` | | 인조잔디 바닥·벽, 노출·채도·비네팅·선명화·노이즈를 실물 사진 통계에 맞춤 (`sim_look.py`) |
+| `--fish_fov` | 120 | 어안 대각 화각 (기존 160 은 실물보다 너무 휨) |
+| `--camera_tilt` | 0.35 | 카메라 기울기 (0.75 이상은 차체가 화면을 가림) |
+| `--real 1` | | 21 Hz 판단, 지연 0.12 s, 데드밴드 0.06, 모터 0.15 = 0.067 m/s, 응답 지연, 궤도 회전 효율 0.75, 좌우 편차 (`sim_realism.py`) |
+| `--real_noise` | 0 | `--look real` 과 같이 쓸 때 노이즈 중복 방지 |
+| `--view real` | | 녹화 관찰 카메라를 실물 영상(휴대폰)과 비슷한 각도로 |
+| `--dump_pin` | 폴더 | 원본 핀홀 프레임 + 카메라 자세 저장 (화각 맞추기용) |
+
+화면 맞추기 도구: `jetank_isaac/fit_camera_fish.py` (화각·기울기 후보 비교), `jetank_isaac/tools/real_vs_sim.py` (밝기·채도·대비·선명도 비교),
+`jetank_isaac/tools/cte_stats.py`, `tools/smooth_stats.py` (이탈·흔들림 통계).
+
+한계: 궤도 미끄러짐·지연·모터 응답은 추정치입니다. 실물로 "모터 0.15 로 3초 직진 거리", "왼쪽 0.3·오른쪽 0 으로 3초 회전 각도", "처음 움직이는 모터값" 을 재면
+`--real_v015`, `--real_turn_eff`, `--real_deadband` 를 실측값으로 바꿀 수 있습니다. 기존 콘 회피 모델은 이 설정에서 9바퀴 중 6바퀴 무사고라서, 이 설정으로 다시 학습하는 것이 다음 단계입니다.
 
 ---
 

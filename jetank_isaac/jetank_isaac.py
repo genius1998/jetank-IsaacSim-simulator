@@ -7,7 +7,7 @@ road_following 추론/조향)을 그대로 가져와서 같은 시나리오를 I
   python jetank_isaac.py --scenario pick --record videos/isaac_pick.mp4
   python jetank_isaac.py --scenario road --model jetank_models/best_steering_model_xy_test.pth
   python jetank_isaac.py --scenario road --route 1 --heads ms --split jetank_models/cone_avoidance/main_v2.pth,jetank_models/cone_avoidance/side_v1.pth,jetank_models/cone_avoidance/block_near.pth --cone_cfg cycle   # 트래픽콘 회피
-
+  python jetank_isaac.py --scenario road --model jetank_models/best_steering_model_xy_test.pth --speed_gain 0.15 --look real --fish_fov 120 --camera_tilt 0.35 --real 1 --real_noise 0 --view real   # 실물과 비슷한 화면·물리
 venv 의 python 으로 실행: %USERPROFILE%\\isaacsim_venv\\Scripts\\python.exe
 """
 import argparse
@@ -78,6 +78,15 @@ ap.add_argument('--route', type=int, default=0, help='1 = 갈림길 + 트래픽�
 ap.add_argument('--cone_cfg', default='random', help='콘 배치: random 또는 "red=L,blue=R,green=none" 형식')
 ap.add_argument('--fork_bias', type=float, default=0.0, help='수집: 갈림 앞에서 시작하는 비율 (0~1)')
 ap.add_argument('--avoid_bias', type=float, default=0.0, help='회피 중 막힌 쪽 반대로 더 붙는 조향 오프셋')
+ap.add_argument('--real', type=int, default=0, help='1 = 실물 JETANK 프로필 (제어 주기·지연·모터·미끄러짐·카메라 노이즈, sim_realism.py)')
+ap.add_argument('--real_hz', type=float, default=21.0, help='실물: 추론/제어 주기 (jetbot Camera 21 fps)')
+ap.add_argument('--real_latency', type=float, default=0.12, help='실물: 카메라 영상 → 모터 반영 지연 (s)')
+ap.add_argument('--real_deadband', type=float, default=0.06, help='실물: 이 모터값 이하는 안 돎')
+ap.add_argument('--real_v015', type=float, default=0.067, help='실물: 모터값 0.15 일 때 속도 (m/s, 실물 영상에서 추정)')
+ap.add_argument('--real_tau', type=float, default=0.12, help='실물: 모터 응답 1차 지연 (s)')
+ap.add_argument('--real_turn_eff', type=float, default=0.75, help='실물: 궤도 미끄러짐 때문에 실제로 도는 비율')
+ap.add_argument('--real_asym', type=float, default=0.03, help='실물: 좌우 모터 편차 최대 비율 (실행마다 무작위)')
+ap.add_argument('--real_noise', type=float, default=4.0, help='실물: 카메라 노이즈 σ (0~255), 0 = 끔')
 ap.add_argument('--near_junction', type=float, default=0.12, help='충돌 감지 정답: 갈림 입구까지 이 거리 안이고 본선에 콘이 있으면 막힘')
 ap.add_argument('--split', default='', help='분리형: "직진.pth,샛길.pth,충돌감지.pth" (heads ms 와 같이)')
 ap.add_argument('--heads', choices=['lr', 'ms'], default='lr', help='ms = 본선/샛길 (본선 앞에 콘이 있을 때만 샛길)')
@@ -91,6 +100,10 @@ ap.add_argument('--cone_hold', type=float, default=6.0, help='막힘 판단으�
 ap.add_argument('--label_mode', choices=['point', 'steer'], default='point',
                 help='point = 선 위 앞쪽 점 그대로 / steer = 같은 높이에서 전문가 조향과 같아지는 겨냥점')
 ap.add_argument('--slick_body', type=int, default=1, help='road: 1 = 차체 전체 마찰 0 (지시한 조향이 그대로 나오게)')
+ap.add_argument('--fish_fov', type=float, default=160.0, help='어안 대각 화각 (deg). 실물 사진과 맞춘 값은 sim_look.py 참고')
+ap.add_argument('--dump_pin', default='', help='폴더: 원본 핀홀 프레임 + 카메라 자세 저장 (실물 화각 맞추기용)')
+ap.add_argument('--view', choices=['top', 'real'], default='top', help='road 녹화 관찰 카메라: real = 실물 영상과 비슷한 각도')
+ap.add_argument('--look', choices=['sim', 'real'], default='sim', help='real = 실물 카메라처럼 (방 배경, 노출/색, 노이즈) sim_look.py')
 args = ap.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -377,6 +390,9 @@ def main():
     GroundPlane('/World/ground', size=20.0, color=np.array([0.17, 0.3, 0.2]),
                 physics_material=PhysicsMaterial('/World/pm_floor', static_friction=0.8, dynamic_friction=0.8))
     textured_mat(stage, args.mat)
+    if args.look == 'real':  # 실물 사진처럼 매트 둘레에 방 (인조잔디, 벽, 의자·책상)
+        from sim_look import build_room
+        build_room(stage, args.mat, np.random.default_rng(args.seed + 1000))
     # 조명
     from pxr import UsdLux
     dome = UsdLux.DomeLight.Define(stage, '/World/dome')
@@ -443,6 +459,8 @@ def main():
     # 3인칭 녹화 카메라 (Gazebo record.launch 와 같은 위치)
     if args.scenario == 'road':
         eye, target, vfov = (0.0, -1.55, 1.35), (0.0, 0.0, 0.0), 1.0
+        if args.view == 'real':  # 실물 영상(휴대폰)과 비슷한 관찰 각도: 매트 -x 쪽 (보라·파랑·빨강 변) 에서 비스듬히
+            eye, target, vfov = (-1.30, -0.30, 1.05), (0.08, 0.02, 0.0), 1.05
     else:
         eye, target, vfov = (0.85, -0.72, 0.50), (0.06, -0.10, 0.10), 0.8  # (hfov) Gazebo pick 카메라와 같음
         if args.cam == 'closeup':  # 집는 순간 손가락 끝 근접 (큐브 기준)
@@ -549,7 +567,15 @@ def main():
         av = robot.get_angular_velocity()
         robot.set_angular_velocity(np.array([av[0], av[1], w]))
 
-    maps = build_map(PIN_W, PIN_H, 224, 224, 160.0)
+    maps = build_map(PIN_W, PIN_H, 224, 224, args.fish_fov)
+    look = None
+    if args.look == 'real':
+        from sim_look import RealLook
+        look = RealLook(np.random.default_rng(args.seed + 2000))
+
+    def onboard_fish(bgr):
+        f = np.ascontiguousarray(apply_map(bgr, maps))
+        return look(f) if look is not None else f
     writer = Mp4Writer(args.record, 1280, 720, FPS) if args.record else None
     title = 'JETANK road following (Isaac Sim)' if args.scenario == 'road' else 'JETANK pick and place (Isaac Sim)'
     if args.label:
@@ -658,6 +684,10 @@ def main():
             robot.set_angular_velocity(np.zeros(3))
             road_tools.update(hint=None, ou=0.0, ep_t=0.0, skip=6)
 
+    real = None
+    if args.scenario == 'road' and args.real and not args.route and not args.expert:
+        from sim_realism import RealProfile
+        real = RealProfile(args, rng)
     route = None
     if args.scenario == 'road' and args.route:
         from sim_route_mode import RouteMode
@@ -704,7 +734,7 @@ def main():
         if route is not None and t > 3.0:
             bgr = rgba_to_bgr(onboard.get_rgba())
             if bgr is not None and bgr.shape[0] == PIN_H:
-                route.step(t, frame_i, np.ascontiguousarray(apply_map(bgr, maps)))
+                route.step(t, frame_i, onboard_fish(bgr))
         elif args.scenario == 'road' and t > 3.0:
             bgr = rgba_to_bgr(onboard.get_rgba())
             rpos, rq = robot.get_world_pose()
@@ -715,7 +745,13 @@ def main():
                 pr = road_tools.get('pred', (0.0, 0.0, 0.0, 0.0, 0.0))  # 직전 프레임의 모델 출력 / 정답 라벨
                 road_tools['log'].write(f'{t:.3f},{rpos[0]:.4f},{rpos[1]:.4f},{ryaw:.4f},{cte:.4f},' + ','.join(f'{v:.4f}' for v in pr) + '\n')
             if bgr is not None and bgr.shape[0] == PIN_H:
-                fish = np.ascontiguousarray(apply_map(bgr, maps))
+                fish = onboard_fish(bgr)
+                if args.dump_pin and frame_i % 15 == 0:
+                    os.makedirs(args.dump_pin, exist_ok=True)
+                    cpd, cqd = onboard.get_world_pose(camera_axes='usd')
+                    cv2.imwrite(os.path.join(args.dump_pin, f'pin_{frame_i:05d}.png'), bgr)
+                    with open(os.path.join(args.dump_pin, 'poses.csv'), 'a', encoding='utf-8') as fpd:
+                        fpd.write(f'pin_{frame_i:05d}.png,' + ','.join(f'{v:.5f}' for v in list(cpd) + list(cqd)) + f',{cte:.4f}\n')
                 if args.expert:
                     v0 = args.speed_gain * args.max_wheel_speed
                     v, w = pure_pursuit(rpos, ryaw, path.ahead(ri, args.pp_ahead), v0)
@@ -793,6 +829,14 @@ def main():
                         road_tools['ep_t'] += 1.0 / FPS
                         if road_tools['ep_t'] > args.episode or abs(cte) > (0.07 if args.expert == 3 else 0.10):
                             teleport_random()
+                elif real is not None:  # 실물 프로필: 21 Hz 판단, 지연·노이즈 영상, 모터 특성
+                    rf_ = real.frame(t, fish)
+                    if rf_ is not None and real.due(t):
+                        px_, py_, left, right = follower.step(rf_)
+                        real.set_motors(left, right)
+                        road_tools['pred'] = (px_, py_, 0.0, float('nan'), float('nan'))
+                    v, w = real.twist(1.0 / FPS)
+                    drive(v, w)
                 else:
                     px_, py_, left, right = follower.step(fish)
                     v, w = rfm.motors_to_twist(left, right, args.max_wheel_speed, 0.12)
@@ -942,7 +986,7 @@ def main():
             main_bgr = rgba_to_bgr(video_cam.get_rgba())
             on = rgba_to_bgr(onboard.get_rgba())
             if main_bgr is not None and main_bgr.shape[0] == 720:
-                inset = np.ascontiguousarray(apply_map(on, maps)) if on is not None and on.shape[0] == PIN_H else None
+                inset = onboard_fish(on) if on is not None and on.shape[0] == PIN_H else None
                 tt = title
                 if route is not None and route.model is not None:  # 지금 어떤 모델로 달리는지 표시
                     tt = f'{title} | {"SIDE model (cone on main)" if route.hold > 0 else "MAIN model"} | block p={getattr(route, "last_pM", 0):.2f}'

@@ -108,6 +108,10 @@ class RouteMode:
             self.model = SplitModels(a.split)  # 직진, 샛길, 충돌감지 순서
         else:
             self.model = RouteModel(a.model) if (a.expert in (0, 3) and a.model) else None
+        self.real = None
+        if a.real and a.expert in (0, 3):  # 실물 프로필은 모델이 운전할 때만 (전문가 주행은 정답이므로 그대로)
+            from sim_realism import RealProfile
+            self.real = RealProfile(a, rng)
         self.writer = None
         if a.collect:
             os.makedirs(a.collect, exist_ok=True)
@@ -192,6 +196,14 @@ class RouteMode:
                     rp, _ = self.robot.get_world_pose()
                     print(f'[route] HIT {fk} cone at {np.round(p, 3).tolist()} (home {self.cone_home[fk]}) robot {np.round(rp, 3).tolist()} seg={self.loc} head={self.head}', flush=True)
                 self.hits.add(fk)
+
+    def real_step(self, t, fish):
+        """실물 프로필: 지연 버퍼에 넣고, 제어 주기이며 지연된 영상이 있으면 True (self.real_fish 에 담음)."""
+        f = self.real.frame(t, fish)
+        if f is not None and self.real.due(t):
+            self.real_fish = f
+            return True
+        return False
 
     # ---------------- 순간이동 (수집용)
     def teleport_random(self):
@@ -326,7 +338,11 @@ class RouteMode:
             v = v0
             self.ou += -self.ou * (2.0 / self.fps) + a.steer_noise * math.sqrt(2.0 / self.fps) * self.rng.normal()
             w += self.ou
+        elif self.real is not None and not self.real_step(t, fish):
+            v, w = self.real.twist(dt)  # 실물 프로필: 이번 프레임은 새 판단 없음 (이전 모터값 유지, 모터 지연 반영)
         else:  # 모델 운전 (평가, DAgger)
+            if self.real is not None:
+                fish = self.real_fish  # 지연·노이즈 섞인 영상으로 판단
             (xl, yl), (xr, yr), pL, pR = self.model(fish)
             bl, br = pL > 0.5, pR > 0.5
             cone = self.model.cone
@@ -380,7 +396,11 @@ class RouteMode:
                 pL, pR = pM, float(use_side)
                 extra = 0.0
             lm, rm, self.alast = steer_from_xy(x, y, a.steering_gain, spd, self.alast, a.steering_dgain, a.steering_bias + extra)
-            v, w = self.rfm.motors_to_twist(lm, rm, a.max_wheel_speed, 0.12)
+            if self.real is not None:
+                self.real.set_motors(lm, rm)
+                v, w = self.real.twist(dt)
+            else:
+                v, w = self.rfm.motors_to_twist(lm, rm, a.max_wheel_speed, 0.12)
         self.drive(v, max(-3.0, min(3.0, w)))
         self.stuck = (getattr(self, 'stuck', 0.0) + dt) if v < 0.01 else 0.0
         if a.expert == 0 and (line_d > 0.12 or self.stuck > 4.0):  # 선을 놓침 / 양쪽 다 막혔다고 멈춤 → 기록하고 시작 위치로
