@@ -34,7 +34,8 @@ BIN_SIDE, BIN_OFF = -1, 0.14
 BIN_IN, BIN_WALL_H, BIN_T = 0.08, 0.04, 0.004
 CUBE = 0.03
 ARM_AXIS_X = 0.0445   # base_footprint 에서 팔 yaw 축까지 (앞쪽)
-REACH = (0.155, 0.212)  # 바닥 큐브를 집을 수 있는 팔 반경 (yaw 축 기준, IK 로 확인)
+REACH = (0.155, 0.212)
+UP_Q = (0.0, -0.7, 0.0)  # 팔을 위로 세운 자세 (yaw, shoulder, elbow)  # 바닥 큐브를 집을 수 있는 팔 반경 (yaw 축 기준, IK 로 확인)
 
 
 def _spot(path, xy, side, off, yaw_jitter=0.0):
@@ -231,6 +232,8 @@ class SortMission:
         lim = ik.limits()
         self.drive_q = np.clip(self.drive_q, lim[:, 0], lim[:, 1])  # shoulder -0.9 → 관절 한계 -0.7
         self.arm_q = self.drive_q.copy()
+        for j in self.GJ:  # 주행 자세(home): 실물처럼 그리퍼 열어 둠
+            self.targets[j] = self.GO
         self.done_cubes, self.events = [], []
         self.cool = 0.0
         self.look = None
@@ -308,7 +311,7 @@ class SortMission:
                 self.goal_q = np.array(self.plan.pop(0)[1], float)
             else:
                 xyz = self.plan.pop(0)[1]
-                self.goal_q, err = self.ik.solve(xyz, q0=self.arm_q)
+                self.goal_q, err = self.ik.solve(xyz, q0=self._ik_seed(xyz))
                 if err > 0.008:
                     print(f'[sort] IK err {err * 1000:.0f} mm at {np.round(xyz, 3).tolist()}', flush=True)
         d = self.goal_q - self.arm_q
@@ -323,6 +326,12 @@ class SortMission:
         for j, q in zip(self.ik.JOINTS, self.arm_q):
             self.targets[j] = float(q)
         return False
+
+    @staticmethod
+    def _ik_seed(xyz):
+        """IK 초기값을 지금 팔 각도가 아니라 '팔을 세운 자세 + 목표 방향' 으로 고정한다.
+        home(팔 앞으로 뻗음)에서 풀면 다른 해(손목이 기운 자세)로 수렴해 그리퍼가 큐브를 쳐서 밀어냈다."""
+        return np.array([math.atan2(xyz[1], xyz[0] - ARM_AXIS_X), -0.7, 0.0])
 
     def _grip_angle(self):
         jp = self.robot.get_joint_positions()
@@ -348,7 +357,10 @@ class SortMission:
                 ('grip', 0.0, 1.5),
                 ('call', self._check_grasp),
                 ('move', (x, y, self._feasible_z(x, y, (0.10, 0.08, 0.06)))),
-                ('joints', list(self.drive_q)),                        # 팔을 세우고 yaw 0: 카메라 정면 (들고 달림)
+                # 팔을 뻗은 채 yaw 를 돌리면 큐브가 원심력으로 빠져 날아갔다 → 팔을 세운 뒤 돌리고, 마지막에 home 으로
+                ('joints', [self._yaw_to((x, y)), UP_Q[1], UP_Q[2]]),
+                ('joints', list(UP_Q)),
+                ('joints', list(self.drive_q)),                        # home 자세 (yaw 0: 카메라 정면) 로 들고 달림
                 ('call', self._check_hold)]                            # 들어 올리는 중에 미끄러졌는지 한 번 더
 
     def _drop_plan(self, xy):
@@ -366,23 +378,23 @@ class SortMission:
                 ('call', self._dropped),
                 ('move', (x, y, z + 0.01)),
                 ('joints', list(self.drive_q)),
-                ('grip', 0.0, 0.3)]
+                ('grip', 1.0, 0.3)]
 
     def _feasible_z(self, x, y, zs):
         for z in zs:
-            _, err = self.ik.solve((x, y, z), q0=self.arm_q)
+            _, err = self.ik.solve((x, y, z), q0=self._ik_seed((x, y, z)))
             if err < 0.005:
                 return z
         return zs[-1]
 
     def _check_grasp(self, t):
         g = self._grip_angle()
-        self.grasp_ok = g > 0.08  # 물체가 손가락 사이에 있으면 끝까지 안 닫힌다
+        self.grasp_ok = g > 0.04  # 물체가 손가락 사이에 있으면 끝까지 안 닫힌다
         self._event(t, 'grasp_check', self.track['color'], detail=f'gripper={g:.3f}rad held={self.grasp_ok}')
 
     def _check_hold(self, t):
         g = self._grip_angle()
-        if self.grasp_ok and g < 0.06:  # 들다가 빠지면 그리퍼가 끝까지 닫힌다
+        if self.grasp_ok and g < 0.03:  # 들다가 빠지면 그리퍼가 끝까지 닫힌다
             self.grasp_ok = False
             self._event(t, 'slipped', self.track['color'], detail=f'gripper={g:.3f}rad')
 
@@ -529,7 +541,11 @@ class SortMission:
         self._event(t, f'look_{tr["kind"]}', tr['color'], est=rel, true=self._truth_rel(tr['kind'], tr['color']))
         q = self.arm_q.copy()
         q[0] = self._yaw_to(rel)
-        self.plan, self.goal_q = [('joints', list(q))], None
+        if self.carry:  # 큐브를 든 채로는 팔을 세운 뒤 돌린다 (뻗은 채 돌리면 빠짐)
+            self.plan = [('joints', list(UP_Q)), ('joints', [q[0], UP_Q[1], UP_Q[2]])]
+        else:
+            self.plan = [('joints', list(q))]
+        self.goal_q = None
         self.state = 'TURN'
 
     def _look_step(self, t, img, img_t):
@@ -667,10 +683,10 @@ class SortMission:
                 if tries < 3:  # 놓친 큐브는 대개 바로 옆에 있다 → 그 자리에서 다시 보고 다시 집기
                     tr['tries'], tr['radius'] = tries + 1, 0.10
                     for j in self.GJ:
-                        self.targets[j] = 0.0
+                        self.targets[j] = self.GO
                     self._begin_look(t)
                     return
-                self.plan, self.goal_q = [('grip', 0.0, 0.3), ('joints', list(self.drive_q))], None
+                self.plan, self.goal_q = [('grip', 1.0, 0.3), ('joints', list(self.drive_q))], None
                 self.state = 'RECOVER'
                 return
         elif self.state == 'DROP':

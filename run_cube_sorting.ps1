@@ -14,7 +14,7 @@ $py = Join-Path $env:USERPROFILE 'isaacsim_venv\Scripts\python.exe'
 if (-not $Model) { $Model = Join-Path $here 'jetank_models\best_steering_model_xy_test.pth' }
 $env:OMNI_KIT_ACCEPT_EULA = 'YES'   # NVIDIA Isaac Sim EULA 에 동의한 경우에만
 $a = @("$here\jetank_isaac\jetank_isaac.py", '--scenario', 'road', '--headless', '--model', $Model,
-       '--speed_gain', "$Speed", '--duration', "$Duration", '--arm_pose', '0,-0.9,0',
+       '--speed_gain', "$Speed", '--duration', "$Duration", '--arm_pose', '0,0,0',   # 팔 home (실물 주행 영상과 같은 자세)
        '--look', 'real', '--fish_fov', '120', '--camera_tilt', '0.35', '--real', '1', '--real_noise', '0',
        '--sort', '1', '--sort_cfg', $Cfg, '--seed', "$Seed", '--view', 'follow')
 if ($Log) { $a += @('--sort_log', $Log) }
