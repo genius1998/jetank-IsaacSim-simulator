@@ -17,7 +17,7 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 
 - 선 따라 주행(첫 실물 모델) → 224×224 어안 영상에서 빨강/초록/파랑 큐브(3 cm) 검출 → 바닥 역투영으로 위치 추정 → 오도메트리로 옆에 왔을 때 정지
   → 팔(=팔 회전대에 붙은 카메라)을 돌려 다시 보고 위치 보정 → IK 로 집기 → 같은 색 수거함(3개)에 넣기
-- 결과: 위치 추정 오차 0.2~1.2 cm, seed 3 에서 3개 모두 맞는 통에 분류. seed 5 는 2/3 (남은 한계는 문서 참고)
+- 결과: 위치 추정 오차 0.2~1.2 cm, 두 가지 배치(seed 3, seed 5) 모두 3개 다 맞는 통에 분류
 - 실행: `powershell -ExecutionPolicy Bypass -File .\run_cube_sorting.ps1 -Record videos\cube_sorting.mp4`
 
 ## 이전 브랜치(`feature/real-robot-sim`)에서 추가된 것
