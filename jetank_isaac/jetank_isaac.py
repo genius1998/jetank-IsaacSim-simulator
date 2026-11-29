@@ -102,8 +102,11 @@ ap.add_argument('--label_mode', choices=['point', 'steer'], default='point',
 ap.add_argument('--slick_body', type=int, default=1, help='road: 1 = 차체 전체 마찰 0 (지시한 조향이 그대로 나오게)')
 ap.add_argument('--fish_fov', type=float, default=160.0, help='어안 대각 화각 (deg). 실물 사진과 맞춘 값은 sim_look.py 참고')
 ap.add_argument('--dump_pin', default='', help='폴더: 원본 핀홀 프레임 + 카메라 자세 저장 (실물 화각 맞추기용)')
-ap.add_argument('--view', choices=['top', 'real'], default='top', help='road 녹화 관찰 카메라: real = 실물 영상과 비슷한 각도')
+ap.add_argument('--view', choices=['top', 'real', 'follow'], default='top', help='road 녹화 관찰 카메라: real = 실물 영상과 비슷한 각도')
 ap.add_argument('--look', choices=['sim', 'real'], default='sim', help='real = 실물 카메라처럼 (방 배경, 노출/색, 노이즈) sim_look.py')
+ap.add_argument('--sort', type=int, default=0, help='1 = 색상 큐브 분류 미션 (선 추종 + 색 검출 + 팔로 집어 같은 색 수거함에, sim_sort_mode.py)')
+ap.add_argument('--sort_cfg', default='random', help='random 또는 "cubes=red,green,blue;bins=blue,red,green" (큐브 자리 left,top,bottom / 수거함 진행 순서)')
+ap.add_argument('--sort_log', default='', help='CSV: 분류 미션 이벤트 (추정 위치 vs 실제 위치 오차 포함)')
 args = ap.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -410,7 +413,7 @@ def main():
 
     # 시작 자세 (Gazebo launch 와 같은 기본값)
     if args.scenario == 'road':
-        sx, sy, syaw = (0.155 - 0.5) * args.mat, 0.0, math.pi / 2
+        sx, sy, syaw = (0.155 - 0.5) * args.mat, (-0.25 if args.sort else 0.0), math.pi / 2
     else:
         sx, sy, syaw = 0.0, -0.15, 0.0
     robot = world.scene.add(SingleArticulation(robot_path, name='jetank',
@@ -488,6 +491,13 @@ def main():
                                             scale=np.array([0.01, 0.09, args.walls_h]), size=1.0,
                                             color=np.array([0.25, 0.45, 0.85])))
             print(f'[isaac] walls gap {args.walls_gap * 1000:.1f} mm', flush=True)
+
+    sort_objs = None
+    if args.scenario == 'road' and args.sort:
+        from sim_road_tools import LoopPath as _LP
+        from sim_sort_mode import build_scene
+        sort_objs = build_scene(world, _LP(os.path.join(args.pkg, 'models', 'ssafy_mat', 'mat_layout.json'), args.mat),
+                                args.sort_cfg, np.random.default_rng(args.seed + 3000), (sx, sy, syaw))
 
     cones = []  # 갈림 3곳에 하나씩 (red, blue, green). 안 쓸 때는 매트 밖 멀리
     if args.scenario == 'road' and args.route:
@@ -577,7 +587,7 @@ def main():
         f = np.ascontiguousarray(apply_map(bgr, maps))
         return look(f) if look is not None else f
     writer = Mp4Writer(args.record, 1280, 720, FPS) if args.record else None
-    title = 'JETANK road following (Isaac Sim)' if args.scenario == 'road' else 'JETANK pick and place (Isaac Sim)'
+    title = ('JETANK color cube sorting (Isaac Sim)' if args.sort else 'JETANK road following (Isaac Sim)') if args.scenario == 'road' else 'JETANK pick and place (Isaac Sim)'
     if args.label:
         title = args.label
     duration = args.duration or {'road': 60.0, 'pick': 75.0, 'teleop': 1e9}[args.scenario]
@@ -685,7 +695,7 @@ def main():
             road_tools.update(hint=None, ou=0.0, ep_t=0.0, skip=6)
 
     real = None
-    if args.scenario == 'road' and args.real and not args.route and not args.expert:
+    if args.scenario == 'road' and args.real and not args.route and (not args.expert or args.sort):
         from sim_realism import RealProfile
         real = RealProfile(args, rng)
     route = None
@@ -708,6 +718,14 @@ def main():
             follower = rfm.CvLineFollower(*g)
             print('[isaac] .pth 없음 -> OpenCV 선 추종으로 대체', flush=True)
 
+    sort = None
+    if sort_objs is not None:
+        from sim_sort_mode import SortMission
+        sort = SortMission(args, robot, onboard, real, follower, ik, targets, GRIP_JOINTS, GRIPPER_OPEN, idx, *sort_objs,
+                           maps, (PIN_W, PIN_H, HFOV), cv2, FPS, path, args.sort_log)
+        if args.sort_log:
+            os.makedirs(os.path.dirname(os.path.abspath(args.sort_log)), exist_ok=True)
+
     # pick & place 웨이포인트 (jetank_gazebo/pick_place.py 와 같은 값)
     plan = []
     if args.scenario == 'pick':
@@ -728,10 +746,33 @@ def main():
         drive(0.0, 0.0)
         world.step(render=True)
     t, frame_i = 0.0, 0
+    fcam = fyaw = None
+    hold = None
     while app.is_running() and t < duration:
         # ---- 제어
         send()
-        if route is not None and t > 3.0:
+        if sort is not None and t > 3.0:
+            bgr = rgba_to_bgr(onboard.get_rgba())
+            if bgr is not None and bgr.shape[0] == PIN_H:
+                v_, w_ = sort.step(t, frame_i, onboard_fish(bgr))
+                if sort.state != 'DRIVE' and abs(v_) < 1e-3 and abs(w_) < 1e-3:
+                    # 멈춰서 팔을 움직이는 동안: 실물 궤도는 바닥 마찰로 버티지만 이 시뮬은 차체 마찰 0 (slick_body)
+                    # 이라 팔 반동에 차체가 밀린다 (실측 2~3 cm) → 멈춘 자리를 붙잡는다 (= 궤도 정지 마찰)
+                    hp_, hq_ = robot.get_world_pose()
+                    hyaw = math.atan2(2 * (hq_[0] * hq_[3] + hq_[1] * hq_[2]), 1 - 2 * (hq_[2] ** 2 + hq_[3] ** 2))
+                    if hold is None:
+                        hold = (np.array(hp_[:2], float), hyaw)
+                    e_ = (hold[0] - np.array(hp_[:2], float)) * 8.0
+                    lv_ = robot.get_linear_velocity()
+                    robot.set_linear_velocity(np.array([e_[0], e_[1], lv_[2]]))
+                    av_ = robot.get_angular_velocity()
+                    robot.set_angular_velocity(np.array([av_[0], av_[1], math.atan2(math.sin(hold[1] - hyaw), math.cos(hold[1] - hyaw)) * 8.0]))
+                else:
+                    hold = None
+                    drive(v_, w_)
+            if sort.finished_t is not None and t > sort.finished_t + 3.0:
+                break
+        elif route is not None and t > 3.0:
             bgr = rgba_to_bgr(onboard.get_rgba())
             if bgr is not None and bgr.shape[0] == PIN_H:
                 route.step(t, frame_i, onboard_fish(bgr))
@@ -935,6 +976,17 @@ def main():
             for j, q in zip(ArmIK.JOINTS, arm_q):
                 targets[j] = float(q)
 
+        if args.view == 'follow' and args.scenario == 'road':
+            rp_, rq_ = robot.get_world_pose()
+            yw_ = math.atan2(2 * (rq_[0] * rq_[3] + rq_[1] * rq_[2]), 1 - 2 * (rq_[2] ** 2 + rq_[3] ** 2))
+            fc = np.array([rp_[0] + 0.05 * math.cos(yw_), rp_[1] + 0.05 * math.sin(yw_), 0.03])
+            if fcam is None:
+                fcam, fyaw = fc.copy(), yw_
+            fcam = fcam + (fc - fcam) * 0.08  # 부드럽게 따라감
+            fyaw += math.atan2(math.sin(yw_ - fyaw), math.cos(yw_ - fyaw)) * 0.04
+            off = np.array([-0.42 * math.cos(fyaw - 0.6), -0.42 * math.sin(fyaw - 0.6), 0.38])
+            e_ = tuple(fcam + off)
+            usd_camera(stage, '/World/video_cam', e_, look_at_quat(e_, tuple(fcam)))
         world.step(render=True)
         t += 1.0 / FPS
         frame_i += 1
@@ -988,6 +1040,9 @@ def main():
             if main_bgr is not None and main_bgr.shape[0] == 720:
                 inset = onboard_fish(on) if on is not None and on.shape[0] == PIN_H else None
                 tt = title
+                if sort is not None:
+                    tt = f'{title} | {sort.status()}'
+                    inset = sort.inset(inset) if inset is not None else None
                 if route is not None and route.model is not None:  # 지금 어떤 모델로 달리는지 표시
                     tt = f'{title} | {"SIDE model (cone on main)" if route.hold > 0 else "MAIN model"} | block p={getattr(route, "last_pM", 0):.2f}'
                 writer.write(compose(main_bgr, inset, tt, t))
@@ -1005,6 +1060,8 @@ def main():
         writer.close()
     if route is not None:
         route.close()
+    if sort is not None:
+        sort.close()
     if road_tools is not None:
         if road_tools['log'] is not None:
             road_tools['log'].close()

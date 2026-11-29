@@ -9,7 +9,18 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 |---|---|
 | ![views](docs/media/free_camera_test.jpg) | ![fisheye](docs/media/camera_fisheye_224.png) |
 
-## 이 브랜치(`feature/real-robot-sim`)에서 추가된 것
+## 이 브랜치(`feature/cube-sorting`)에서 추가된 것
+
+`feature/real-robot-sim`(실물 근사 화면·물리) 위에, **색상 큐브 분류 미션**을 더했습니다 → 자세히: [docs/CUBE_SORTING.md](docs/CUBE_SORTING.md)
+
+![색상 큐브 분류](docs/media/cube_sorting.gif)
+
+- 선 따라 주행(첫 실물 모델) → 224×224 어안 영상에서 빨강/초록/파랑 큐브(3 cm) 검출 → 바닥 역투영으로 위치 추정 → 오도메트리로 옆에 왔을 때 정지
+  → 팔(=팔 회전대에 붙은 카메라)을 돌려 다시 보고 위치 보정 → IK 로 집기 → 같은 색 수거함(3개)에 넣기
+- 결과: 위치 추정 오차 0.2~1.2 cm, seed 3 에서 3개 모두 맞는 통에 분류. seed 5 는 2/3 (남은 한계는 문서 참고)
+- 실행: `powershell -ExecutionPolicy Bypass -File .\run_cube_sorting.ps1 -Record videos\cube_sorting.mp4`
+
+## 이전 브랜치(`feature/real-robot-sim`)에서 추가된 것
 
 `feature/cone-avoidance` 위에, **실물 JETANK 와 비슷한 화면·물리 설정**을 더했습니다 → [13장](#13-실물-jetank-와-비슷한-화면물리), 자세히: [docs/REAL_ROBOT_SIM.md](docs/REAL_ROBOT_SIM.md)
 
@@ -19,7 +30,7 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 - 결과: 기존 시뮬 평균 이탈 16 cm (선을 거의 못 읽음) → **4.8 cm, 속도 0.15 에서 한 바퀴 완주**, 0.25 에서 더 흔들림 (실물과 같은 경향)
 - 실행: `powershell -ExecutionPolicy Bypass -File .\run_real_like.ps1 -Record videos\real_like.mp4`
 
-## 이전 브랜치(`feature/cone-avoidance`)에서 추가된 것
+## 그 이전 브랜치(`feature/cone-avoidance`)에서 추가된 것
 
 | 도로 자율주행 (평균 이탈 17 cm → **0.7 cm**) | 트래픽콘 회피 + 자율주행 (**24바퀴 콘 충돌 0**) |
 |---|---|
@@ -61,6 +72,7 @@ jetank-IsaacSim-simulator/
 │   ├─ sim_road_tools.py       도로 주행: 도면 선 경로, 전문가 조향(pure pursuit), 어안 투영 라벨
 │   ├─ sim_route_tools.py      갈림 3곳 경로 그래프 (세그먼트 + 갈림 규칙), 콘 막힘 판정
 │   ├─ sim_route_mode.py       콘 회피 모드: 수집·DAgger·평가·전환 규칙
+│   ├─ sim_sort_mode.py        색상 큐브 분류 미션: 색 검출·역투영·오도메트리·IK 집기 상태머신
 │   ├─ sim_cone.py             미니 트래픽콘 (주황 + 흰 반사띠 + 받침, 강체)
 │   ├─ train_road_sim.py       도로 주행 모델 학습 (시뮬 데이터)
 │   ├─ train_split.py          직진 / 샛길 / 충돌 감지 모델 학습
