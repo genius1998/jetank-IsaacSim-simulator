@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# runtime files
+jetank_isaac/teleop_password.txt
+jetank_isaac/datasets/
+jetank_isaac/models/
+/videos/
+*.log

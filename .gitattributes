@@ -3,3 +3,6 @@
 *.stl binary
 *.png binary
 *.jpg binary
+*.pth binary
+*.mp4 binary
+*.gif binary

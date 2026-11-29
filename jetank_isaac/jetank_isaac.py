@@ -6,6 +6,7 @@ road_following 추론/조향)을 그대로 가져와서 같은 시나리오를 I
   python jetank_isaac.py --scenario road --record videos/isaac_road.mp4
   python jetank_isaac.py --scenario pick --record videos/isaac_pick.mp4
   python jetank_isaac.py --scenario road --model jetank_models/best_steering_model_xy_test.pth
+  python jetank_isaac.py --scenario road --route 1 --heads ms --split jetank_models/cone_avoidance/main_v2.pth,jetank_models/cone_avoidance/side_v1.pth,jetank_models/cone_avoidance/block_near.pth --cone_cfg cycle   # 트래픽콘 회피
 
 venv 의 python 으로 실행: %USERPROFILE%\\isaacsim_venv\\Scripts\\python.exe
 """
@@ -61,6 +62,35 @@ ap.add_argument('--label', default='', help='영상 제목 뒤에 붙일 글')
 ap.add_argument('--mass_fix', type=int, default=1, help='1 = 관성 없는 더미 링크 기본 1 kg 을 1 g 으로 (총 ~2.1 kg)')
 ap.add_argument('--decomp_hulls', type=int, default=32, help='볼록 분해 최대 조각 수')
 ap.add_argument('--dump_collision', default='', help='폴더: 충돌 형상 표/이미지만 저장하고 종료 (시뮬 동작 변화 없음)')
+# ---- 도로 주행 학습용 (road 시나리오)
+ap.add_argument('--expert', type=int, default=0, help='1 = 모델 대신 도면 선을 따라가는 전문가 조향 (데이터 수집용)')
+ap.add_argument('--collect', default='', help='폴더: 전문가 주행 중 로봇 카메라 이미지 + 목표점 라벨 저장 (xy_XXX_YYY_uuid.jpg)')
+ap.add_argument('--collect_every', type=int, default=3, help='몇 프레임마다 저장 (30 fps 기준 3 = 10 장/초)')
+ap.add_argument('--label_ahead', type=float, default=0.20, help='라벨 목표점: 선 위 앞쪽 거리 (m)')
+ap.add_argument('--pp_ahead', type=float, default=0.12, help='전문가 pure pursuit 앞보기 거리 (m)')
+ap.add_argument('--episode', type=float, default=6.0, help='수집: 한 구간 길이 (s). 끝나면 선 위 임의 위치로 옮김')
+ap.add_argument('--perturb', type=float, nargs=2, default=[0.06, 30.0], help='수집: 시작 옆 어긋남 (m), 방향 어긋남 (deg) 최대')
+ap.add_argument('--steer_noise', type=float, default=0.8, help='수집: 조향 잡음 (rad/s, OU 과정)')
+ap.add_argument('--track_log', default='', help='CSV: 매 프레임 t,x,y,yaw,cte (선 이탈 평가)')
+ap.add_argument('--overlay_check', default='', help='폴더: 라벨 점을 그린 확인용 이미지 몇 장 저장')
+ap.add_argument('--seed', type=int, default=0)
+ap.add_argument('--route', type=int, default=0, help='1 = 갈림길 + 트래픽콘 회피 모드 (L/R 두 조향 + 막힘 판단)')
+ap.add_argument('--cone_cfg', default='random', help='콘 배치: random 또는 "red=L,blue=R,green=none" 형식')
+ap.add_argument('--fork_bias', type=float, default=0.0, help='수집: 갈림 앞에서 시작하는 비율 (0~1)')
+ap.add_argument('--avoid_bias', type=float, default=0.0, help='회피 중 막힌 쪽 반대로 더 붙는 조향 오프셋')
+ap.add_argument('--near_junction', type=float, default=0.12, help='충돌 감지 정답: 갈림 입구까지 이 거리 안이고 본선에 콘이 있으면 막힘')
+ap.add_argument('--split', default='', help='분리형: "직진.pth,샛길.pth,충돌감지.pth" (heads ms 와 같이)')
+ap.add_argument('--heads', choices=['lr', 'ms'], default='lr', help='ms = 본선/샛길 (본선 앞에 콘이 있을 때만 샛길)')
+ap.add_argument('--avoid_margin', type=float, default=0.0, help='모범 주행: 콘 옆 가지를 지날 때 콘 반대쪽으로 비켜 달리는 거리 (m)')
+ap.add_argument('--avoid_time', type=float, default=1.5, help='avoid_bias 를 주는 시간 (판단 직후, s)')
+ap.add_argument('--arm_pose', default='', help='road: 팔 관절 rad "yaw,shoulder,elbow" (예 0,-0.9,1.0 = 접기)')
+ap.add_argument('--decide', choices=['block', 'cone'], default='cone', help='갈림 선택: block = 막힘 출력, cone = 콘 위치 + 규칙')
+ap.add_argument('--fork_div', type=float, default=0.04, help='두 조향점 x 차이가 이보다 크면 갈림 안으로 봄')
+ap.add_argument('--cone_vmin', type=float, default=-0.6, help='콘이 이보다 화면 아래(가까이)일 때만 판단')
+ap.add_argument('--cone_hold', type=float, default=6.0, help='막힘 판단으로 바꾼 갈림 방향을 유지하는 시간 (s)')
+ap.add_argument('--label_mode', choices=['point', 'steer'], default='point',
+                help='point = 선 위 앞쪽 점 그대로 / steer = 같은 높이에서 전문가 조향과 같아지는 겨냥점')
+ap.add_argument('--slick_body', type=int, default=1, help='road: 1 = 차체 전체 마찰 0 (지시한 조향이 그대로 나오게)')
 args = ap.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -378,6 +408,14 @@ def main():
         p = find_prim(stage, root, ln)
         if p:
             bind_physics_material(stage, p, slick)
+    if args.scenario == 'road' and args.slick_body:
+        # 도로 주행: 차체 바닥(상자 충돌)이 매트와 마찰하면 지시한 회전 속도의 일부만 나와 조향이 둔해진다.
+        # Gazebo VelocityControl 처럼 지시 속도 = 실제 속도가 되도록 차체 전체를 마찰 0 으로.
+        bind_physics_material(stage, root, slick)
+    # PhysX 기본 마찰 결합은 평균(0 과 바닥 0.8 → 0.4) 이라 바퀴가 옆으로 미끄러지지 못해 지시한 회전의 약 1/4 만 나왔다
+    # (모델 조향이 둔해져 커브에서 이탈). 'min' 으로 하면 실제 마찰 0 → 지시한 각속도가 그대로 나온다.
+    from pxr import PhysxSchema as _PS
+    _PS.PhysxMaterialAPI.Apply(stage.GetPrimAtPath(slick.prim_path)).CreateFrictionCombineModeAttr().Set('min')
     for ln in ('GRIPPER_L1', 'GRIPPER_R1', 'GRIPPER_L2', 'GRIPPER_R2'):
         p = find_prim(stage, root, ln)
         if p:
@@ -433,6 +471,16 @@ def main():
                                             color=np.array([0.25, 0.45, 0.85])))
             print(f'[isaac] walls gap {args.walls_gap * 1000:.1f} mm', flush=True)
 
+    cones = []  # 갈림 3곳에 하나씩 (red, blue, green). 안 쓸 때는 매트 밖 멀리
+    if args.scenario == 'road' and args.route:
+        from sim_cone import make_cone
+        from isaacsim.core.prims import SingleRigidPrim
+        for k, fk in enumerate(('red', 'blue', 'green')):
+            make_cone(stage, f'/World/cone_{fk}')
+            cones.append(world.scene.add(SingleRigidPrim(f'/World/cone_{fk}', name=f'cone_{fk}',
+                                                         position=np.array([3.0 + k * 0.2, 3.0, 0.0]))))
+        print('[isaac] traffic cones x3', flush=True)
+
     from pxr import PhysxSchema
     # 관절 드라이브를 USD 에 직접 설정 (각도 드라이브 단위: stiffness Nm/deg, damping Nm·s/deg)
     d2r = math.pi / 180.0
@@ -477,6 +525,9 @@ def main():
     ik = ArmIK(Urdf(urdf_text))
     targets = {n: 0.0 for n in names if 'wheel' not in n}
     targets['camera_tilt_joint'] = args.camera_tilt
+    if args.arm_pose and args.scenario == 'road':  # 주행 중 팔 자세 (앞으로 뻗으면 갈림 입구에서 옆 가지 콘을 침)
+        for jn, val in zip(('arm_yaw_joint', 'arm_shoulder_joint', 'arm_elbow_joint'), map(float, args.arm_pose.split(','))):
+            targets[jn] = val
 
     def send():
         ji = np.array([idx[n] for n in targets])
@@ -577,10 +628,50 @@ def main():
         start_quat = np.array([math.cos(syaw / 2), 0, 0, math.sin(syaw / 2)])
 
     follower = None
+    road_tools = None
     if args.scenario == 'road':
         from jetank_gazebo import road_following as rfm
+        from sim_road_tools import LoopPath, pure_pursuit, FisheyeProjector
+        import cv2
+        import uuid
+        rng = np.random.default_rng(args.seed)
+        path = LoopPath(os.path.join(args.pkg, 'models', 'ssafy_mat', 'mat_layout.json'), args.mat)
+        proj = FisheyeProjector(maps, PIN_W, PIN_H, HFOV)
+        road_tools = {'hint': None, 'ou': 0.0, 'ep_t': 0.0, 'skip': 10, 'saved': 0, 'checks': 0, 'log': None}
+        if args.collect:
+            os.makedirs(args.collect, exist_ok=True)
+        if args.overlay_check:
+            os.makedirs(args.overlay_check, exist_ok=True)
+        if args.track_log and not args.route:
+            os.makedirs(os.path.dirname(os.path.abspath(args.track_log)), exist_ok=True)
+            road_tools['log'] = open(args.track_log, 'w', encoding='utf-8')
+            road_tools['log'].write('t,x,y,yaw,cte,px,py,w,gx,gy\n')
+
+        def teleport_random():
+            i = int(rng.integers(len(path.p)))
+            p0, h0 = path.pose_at(i)
+            off = rng.uniform(-args.perturb[0], args.perturb[0])
+            hy = h0 + math.radians(rng.uniform(-args.perturb[1], args.perturb[1]))
+            nx, ny = p0[0] - math.sin(h0) * off, p0[1] + math.cos(h0) * off
+            robot.set_world_pose(np.array([nx, ny, 0.004]), np.array([math.cos(hy / 2), 0, 0, math.sin(hy / 2)]))
+            robot.set_linear_velocity(np.zeros(3))
+            robot.set_angular_velocity(np.zeros(3))
+            road_tools.update(hint=None, ou=0.0, ep_t=0.0, skip=6)
+
+    route = None
+    if args.scenario == 'road' and args.route:
+        from sim_route_mode import RouteMode
+        route = RouteMode(args, robot, onboard, drive, proj, cones, rng, FPS, cv2, rfm,
+                          os.path.join(args.pkg, 'models', 'ssafy_mat', 'mat_layout.json'))
+        print(f'[isaac] route mode expert={args.expert} cones={route.cone_cfg}', flush=True)
+    if args.scenario == 'road' and not args.route:
         g = (args.speed_gain, args.steering_gain, args.steering_dgain, args.steering_bias)
-        if args.model and os.path.isfile(args.model):
+        if args.expert == 3:  # DAgger: 모델이 운전, 전문가가 정답만 붙임
+            follower = rfm.RoadFollower(args.model, *g)
+            print('[isaac] DAgger: model drives, expert labels', args.model, flush=True)
+        elif args.expert:
+            print('[isaac] expert driving (pure pursuit on mat loop)', flush=True)
+        elif args.model and os.path.isfile(args.model):
             follower = rfm.RoadFollower(args.model, *g)
             print('[isaac] road following model', args.model, follower.device, flush=True)
         else:
@@ -610,13 +701,113 @@ def main():
     while app.is_running() and t < duration:
         # ---- 제어
         send()
-        if args.scenario == 'road' and t > 3.0:
+        if route is not None and t > 3.0:
             bgr = rgba_to_bgr(onboard.get_rgba())
             if bgr is not None and bgr.shape[0] == PIN_H:
+                route.step(t, frame_i, np.ascontiguousarray(apply_map(bgr, maps)))
+        elif args.scenario == 'road' and t > 3.0:
+            bgr = rgba_to_bgr(onboard.get_rgba())
+            rpos, rq = robot.get_world_pose()
+            ryaw = math.atan2(2 * (rq[0] * rq[3] + rq[1] * rq[2]), 1 - 2 * (rq[2] ** 2 + rq[3] ** 2))
+            ri, cte = path.closest(rpos, road_tools['hint'])
+            road_tools['hint'] = ri
+            if road_tools['log'] is not None:
+                pr = road_tools.get('pred', (0.0, 0.0, 0.0, 0.0, 0.0))  # 직전 프레임의 모델 출력 / 정답 라벨
+                road_tools['log'].write(f'{t:.3f},{rpos[0]:.4f},{rpos[1]:.4f},{ryaw:.4f},{cte:.4f},' + ','.join(f'{v:.4f}' for v in pr) + '\n')
+            if bgr is not None and bgr.shape[0] == PIN_H:
                 fish = np.ascontiguousarray(apply_map(bgr, maps))
-                _, _, left, right = follower.step(fish)
-                v, w = rfm.motors_to_twist(left, right, args.max_wheel_speed, 0.12)
-                drive(v, w)
+                if args.expert:
+                    v0 = args.speed_gain * args.max_wheel_speed
+                    v, w = pure_pursuit(rpos, ryaw, path.ahead(ri, args.pp_ahead), v0)
+                    if args.expert == 2:
+                        # '완벽한 모델' 흉내: 정답 라벨 (x, y) 를 실제 추론과 똑같은 조향식(LiveDemo)에 넣는다.
+                        # 이렇게 모은 데이터는 배포 때와 같은 주행 분포가 된다.
+                        cpos2, cq2 = onboard.get_world_pose(camera_axes='usd')
+                        for la in (args.label_ahead, args.label_ahead * 0.8, args.label_ahead * 0.6):
+                            q2 = path.ahead(ri, la)
+                            pp2 = proj.project(cpos2, cq2, (q2[0], q2[1], 0.001))
+                            if pp2 is not None:
+                                break
+                        if pp2 is not None:
+                            gx2, gy2 = proj.to_xy(*pp2)
+                            ang = math.atan2(gx2, (0.5 - gy2) / 2.0)
+                            st = ang * args.steering_gain + (ang - road_tools.get('alast', 0.0)) * args.steering_dgain + args.steering_bias
+                            road_tools['alast'] = ang
+                            lm = max(min(args.speed_gain + st, 1.0), 0.0)
+                            rm = max(min(args.speed_gain - st, 1.0), 0.0)
+                            v, w = rfm.motors_to_twist(lm, rm, args.max_wheel_speed, 0.12)
+                    w_clean = w  # 잡음 넣기 전 전문가 조향 (label_mode steer 의 정답)
+                    if args.expert == 3:  # DAgger: 실제 운전은 모델, 라벨은 위의 전문가 조향
+                        _, _, lm3, rm3 = follower.step(fish)
+                        v, w = rfm.motors_to_twist(lm3, rm3, args.max_wheel_speed, 0.12)
+                    elif args.collect:  # 조향 잡음 (OU) 으로 선에서 벗어났다 돌아오는 장면도 모음
+                        road_tools['ou'] += -road_tools['ou'] * (2.0 / FPS) + args.steer_noise * math.sqrt(2.0 / FPS) * rng.normal()
+                        w += road_tools['ou']
+                    w = max(-3.0, min(3.0, w))
+                    drive(v, w)
+                    if frame_i % 15 == 0 and not args.collect:
+                        print(f'[expert] t={t:.2f} cmd v={v:.3f} w={w:+.3f} | actual lin={np.linalg.norm(robot.get_linear_velocity()[:2]):.3f} ang={float(robot.get_angular_velocity()[2]):+.3f} yaw={ryaw:+.3f} q={np.round(np.asarray(rq, float), 3).tolist()} cte={cte*100:+.1f}cm', flush=True)
+                    if road_tools['skip'] > 0:
+                        road_tools['skip'] -= 1
+                    elif (args.collect or args.overlay_check) and frame_i % args.collect_every == 0:
+                        cpos, cq = onboard.get_world_pose(camera_axes='usd')
+                        pp = None
+                        for la in (args.label_ahead, args.label_ahead * 0.8, args.label_ahead * 0.6):  # 급커브로 화면 밖이면 조금 가까운 점
+                            tgt = path.ahead(ri, la)
+                            pp = proj.project(cpos, cq, (tgt[0], tgt[1], 0.001))
+                            if pp is not None:
+                                break
+                        if pp is not None:
+                            lx, ly = proj.to_xy(*pp)
+                            if args.label_mode == 'steer':
+                                # 목표점 높이(y)는 선 위 앞쪽 점 그대로, 가로(x)는 LiveDemo 조향식에 넣었을 때
+                                # 전문가(pure pursuit)와 같은 회전이 나오도록 역산한 '겨냥점'.
+                                # w = -2*0.4*gain*angle/0.12 (모터 포화 전)  →  angle = -w*0.12/(0.8*gain)
+                                ang_t = -w_clean * 0.12 / (2 * args.max_wheel_speed * args.steering_gain)
+                                ang_t = max(-1.3, min(1.3, ang_t))
+                                lx = max(-1.0, min(1.0, (0.5 - ly) / 2.0 * math.tan(ang_t)))
+                            if args.collect and -1 <= lx <= 1 and -1 <= ly <= 1:
+                                name = 'xy_%03d_%03d_%s.jpg' % (lx * 50 + 50, ly * 50 + 50, uuid.uuid1())
+                                cv2.imwrite(os.path.join(args.collect, name), fish)
+                                road_tools['saved'] += 1
+                                # 다른 앞보기 거리 라벨도 같이 기록 (다시 수집하지 않고 라벨만 바꿔 학습 가능)
+                                if 'lab' not in road_tools:
+                                    road_tools['lab'] = open(os.path.join(args.collect, 'labels.csv'), 'a', encoding='utf-8')
+                                cols = []
+                                for la in (0.10, 0.12, 0.15, 0.18, 0.20, 0.25, 0.30):
+                                    q = path.ahead(ri, la)
+                                    qq = proj.project(cpos, cq, (q[0], q[1], 0.001))
+                                    cols += [f'{v:.4f}' for v in (proj.to_xy(*qq) if qq else (float('nan'), float('nan')))]
+                                road_tools['lab'].write(f'{name},{cte:.4f},' + ','.join(cols) + '\n')
+                            if args.overlay_check and road_tools['checks'] < 40 and frame_i % (args.collect_every * 10) == 0:
+                                o = fish.copy()
+                                cv2.circle(o, (int(pp[0]), int(pp[1])), 6, (0, 255, 0), 2)
+                                for dd in np.arange(0.04, 0.5, 0.03):  # 선 위 점들 (투영 확인)
+                                    q = path.ahead(ri, dd)
+                                    qq = proj.project(cpos, cq, (q[0], q[1], 0.001))
+                                    if qq is not None:
+                                        cv2.circle(o, (int(qq[0]), int(qq[1])), 2, (0, 0, 255), -1)
+                                cv2.imwrite(os.path.join(args.overlay_check, f'check_{road_tools["checks"]:02d}_cte{cte*100:+.1f}cm.jpg'), o)
+                                road_tools['checks'] += 1
+                    if args.collect:
+                        road_tools['ep_t'] += 1.0 / FPS
+                        if road_tools['ep_t'] > args.episode or abs(cte) > (0.07 if args.expert == 3 else 0.10):
+                            teleport_random()
+                else:
+                    px_, py_, left, right = follower.step(fish)
+                    v, w = rfm.motors_to_twist(left, right, args.max_wheel_speed, 0.12)
+                    drive(v, w)
+                    gx = gy = float('nan')
+                    if road_tools['log'] is not None:  # 같은 순간의 정답 라벨 (모델 오차 확인용)
+                        cpos, cq = onboard.get_world_pose(camera_axes='usd')
+                        tg = path.ahead(ri, args.label_ahead)
+                        pp = proj.project(cpos, cq, (tg[0], tg[1], 0.001))
+                        if pp is not None:
+                            gx, gy = proj.to_xy(*pp)
+                    road_tools['pred'] = (px_, py_, w, gx, gy)
+                    if args.overlay_check and frame_i % 30 == 0 and road_tools['checks'] < 60:
+                        cv2.imwrite(os.path.join(args.overlay_check, f'f{frame_i:05d}_p{px_:+.3f}_{py_:+.3f}_g{gx:+.3f}_{gy:+.3f}_cte{cte*100:+.1f}.png'), fish)
+                        road_tools['checks'] += 1
         elif args.scenario == 'teleop':
             if t - ctl_t >= 0.05 - 1e-6:  # 20 Hz 컨트롤러 (실제 로봇과 같음)
                 cmd, (left, right) = srv.ctl.step(0.05 if ctl_t < 0 else t - ctl_t)
@@ -752,7 +943,10 @@ def main():
             on = rgba_to_bgr(onboard.get_rgba())
             if main_bgr is not None and main_bgr.shape[0] == 720:
                 inset = np.ascontiguousarray(apply_map(on, maps)) if on is not None and on.shape[0] == PIN_H else None
-                writer.write(compose(main_bgr, inset, title, t))
+                tt = title
+                if route is not None and route.model is not None:  # 지금 어떤 모델로 달리는지 표시
+                    tt = f'{title} | {"SIDE model (cone on main)" if route.hold > 0 else "MAIN model"} | block p={getattr(route, "last_pM", 0):.2f}'
+                writer.write(compose(main_bgr, inset, tt, t))
         if frame_i % 150 == 0:
             pos, _ = robot.get_world_pose()
             extra = ''
@@ -765,6 +959,14 @@ def main():
 
     if writer is not None:
         writer.close()
+    if route is not None:
+        route.close()
+    if road_tools is not None:
+        if road_tools['log'] is not None:
+            road_tools['log'].close()
+        if 'lab' in road_tools:
+            road_tools['lab'].close()
+        print(f'[road] saved {road_tools["saved"]} images, checks {road_tools["checks"]}', flush=True)
     app.close()
 
 

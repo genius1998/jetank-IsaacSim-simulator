@@ -9,6 +9,18 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 |---|---|
 | ![views](docs/media/free_camera_test.jpg) | ![fisheye](docs/media/camera_fisheye_224.png) |
 
+## 이 브랜치(`feature/cone-avoidance`)에서 추가된 것
+
+| 도로 자율주행 (평균 이탈 17 cm → **0.7 cm**) | 트래픽콘 회피 + 자율주행 (**24바퀴 콘 충돌 0**) |
+|---|---|
+| ![road](docs/media/road_following.gif) | ![cone](docs/media/cone_avoidance.gif) |
+
+- **도로 자율주행 개선**: 시뮬레이터 안에서 자동 라벨링으로 데이터를 모아 다시 학습. 기존 실물 모델 평균 이탈 17 cm → 0.73 cm (최대 1.97 cm, 3~4바퀴 완주) → [10장](#10-도로-자율주행-개선-시뮬레이터에서-자동-라벨링학습)
+- **트래픽콘 회피**: 매트의 갈림 3곳에서 직진 경로에 콘이 있으면 샛길로 피하고 없으면 직진. 직진 모델 + 샛길 모델 + 충돌 감지 모델 + 전환 규칙 → [11장](#11-트래픽콘-회피--자율주행)
+- **물리 버그 수정**: 바퀴 마찰 결합 방식 때문에 지시한 회전의 약 1/4 만 실제로 돌던 문제 (모든 시나리오에 적용)
+- 학습된 모델 4개를 레포에 포함 (`jetank_models/road_following/`, `jetank_models/cone_avoidance/`)
+- 자세한 시행착오: [docs/ROAD_FOLLOWING.md](docs/ROAD_FOLLOWING.md), [docs/CONE_AVOIDANCE.md](docs/CONE_AVOIDANCE.md)
+
 ## 주요 기능
 
 - **웹 조종 UI** (`http://127.0.0.1:8899`, 비밀번호 로그인): 실물 `jetank_control.py` 와 같은 키 배치, 0.7초 입력이 끊기면 자동 정지(데드맨)
@@ -36,13 +48,24 @@ jetank-IsaacSim-simulator/
 │   ├─ teleop_arm.py           그리퍼 IK
 │   ├─ teleop_scene.py         시점·조명·바닥·장애물
 │   ├─ sim_shim.py             실물 코드 호환 층 (TTLServo, Robot)
+│   ├─ sim_road_tools.py       도로 주행: 도면 선 경로, 전문가 조향(pure pursuit), 어안 투영 라벨
+│   ├─ sim_route_tools.py      갈림 3곳 경로 그래프 (세그먼트 + 갈림 규칙), 콘 막힘 판정
+│   ├─ sim_route_mode.py       콘 회피 모드: 수집·DAgger·평가·전환 규칙
+│   ├─ sim_cone.py             미니 트래픽콘 (주황 + 흰 반사띠 + 받침, 강체)
+│   ├─ train_road_sim.py       도로 주행 모델 학습 (시뮬 데이터)
+│   ├─ train_split.py          직진 / 샛길 / 충돌 감지 모델 학습
+│   ├─ train_route_sim.py, relabel_route_y.py   (실험용: 모델 1개 방식, 라벨 보정)
 │   └─ *_test.py, teleop_latency.py, collision_dump.py   점검 스크립트
 ├─ jetank_gazebo/jetank_gazebo/  ROS 2 패키지 (URDF, STL 메시, 매트 텍스처, 공용 파이썬 로직)
-├─ jetank_models/             학습 모델(.pth) 두는 곳 (Releases 에서 받기)
+├─ jetank_models/             학습 모델(.pth)
+│   ├─ road_following/         시뮬에서 학습한 도로 주행 모델 (평균 0.73 cm)
+│   └─ cone_avoidance/         직진 / 샛길 / 충돌 감지 모델
+├─ docs/                      ROAD_FOLLOWING.md, CONE_AVOIDANCE.md (시행착오 기록), media/ (이미지·영상)
 ├─ real_robot/                실물 JETANK(Jetson Nano)용 노트북·제어 코드
 ├─ docs/media/                README 이미지
 ├─ install_windows.ps1        설치 스크립트
 ├─ run_teleop.ps1             웹 조종 실행
+├─ run_cone_avoidance.ps1     트래픽콘 회피 평가 / 녹화
 ├─ download_model.ps1         학습 모델 다운로드
 └─ requirements-*.txt
 ```
@@ -318,6 +341,113 @@ Jetson Nano 의 JetBot/JETANK 이미지(`jetbot`, `SCSCtrl` 패키지)에서 실
 
 ---
 
+## 10. 도로 자율주행 개선 (시뮬레이터에서 자동 라벨링·학습)
+
+실물에서 학습한 모델(`best_steering_model_xy_test.pth`)은 시뮬레이터에서 선을 평균 17 cm 벗어났습니다.
+사람이 클릭하는 대신 **매트 도면 좌표로 정답을 자동으로 붙여** 다시 모으고 학습했습니다.
+
+### 방법
+1. **모범 주행(전문가)**: `mat_layout.json` 의 루프 선을 월드 좌표 폴리라인으로 만들고 pure pursuit 로 따라감 (평균 이탈 0.38 cm)
+2. **자동 라벨**: 선 위 앞쪽 점을 로봇 카메라 위치·자세로 투영 (핀홀 800×600 → 160° 어안 224×224 역변환, KD-tree)
+3. **다양성**: 선 위 임의 위치로 순간이동(옆 ±6 cm, 방향 ±30°) + 조향 잡음(OU 과정)으로 벗어났다 돌아오는 장면
+4. **겨냥점 라벨**: 목표점 높이(y)는 선 위 30 cm 앞, 가로(x)는 모범 주행이 실제로 꺾는 각속도가 LiveDemo 조향식에서 나오도록 역산한 값
+5. **DAgger**: 모델이 직접 운전하면서 틀리는 장면(갈림 코너)에 정답을 붙여 보강
+
+### 결과 (같은 시작 위치, 속도 0.08 m/s, 실물 LiveDemo 와 같은 조향식)
+
+| 모델 | 평균 이탈 | 최대 | 2 cm 이내 | 비고 |
+|---|---|---|---|---|
+| 모범 주행 (정답) | 0.38 cm | 1.5 cm | 100% | 상한선 |
+| 기존 실물 모델 | 17.0 cm | 39.8 cm | 1% | `docs/media/videos/road_following_old_model.mp4` |
+| 1차 (선 위 30 cm 앞 점 라벨) | 6.3 cm | 12.4 cm | 1% | 코너 컷팅 (라벨 정의의 한계 5.8 cm 에 근접) |
+| 목표점 18 cm 앞 (정답 라벨) | 2.4 cm | 5.7 cm | 51% | 분당 21회 좌우 반전 지그재그 `road_label_18cm_zigzag.mp4` |
+| 2차 (겨냥점 라벨, 4,210장) | 첫 바퀴 최대 1.7 cm | - | - | 갈림 코너에서 이탈 |
+| **3차 (+ DAgger 2,808장)** | **0.72 cm** | **1.88 cm** | **100%** | 200초 4바퀴 완주, 흔들림 없음 `road_following_final.mp4` |
+
+모델: `jetank_models/road_following/best_steering_model_xy_sim3.pth` (resnet18, 출력 x, y — 실물 노트북과 같은 형식이라 웹 UI 추론·실물 LiveDemo 에 그대로 사용 가능)
+
+```powershell
+$py = "$env:USERPROFILE\isaacsim_venv\Scripts\python.exe"; $env:OMNI_KIT_ACCEPT_EULA = "YES"
+& $py jetank_isaac\jetank_isaac.py --scenario road --headless --duration 150 `
+      --model jetank_models\road_following\best_steering_model_xy_sim3.pth --record videos\road_v3.mp4 --track_log videos\road_v3.csv
+```
+
+자세한 시행착오(마찰 버그, 코너 컷팅, 목표점 거리 비교, 데이터 양 실험): [docs/ROAD_FOLLOWING.md](docs/ROAD_FOLLOWING.md)
+
+## 11. 트래픽콘 회피 + 자율주행
+
+매트의 갈림 3곳(빨강·파랑·초록)에서 **직진(본선) 경로에 트래픽콘이 있으면 샛길로 피하고, 없으면 직진**합니다.
+
+![갈림 경로](docs/media/fork_graph.png)
+
+### 구조
+
+```
+로봇 카메라 224x224 ──┬─▶ 충돌 감지 모델 (block_near) ── 막힘 확률 > 0.5 ? ──┐
+                      ├─▶ 직진 모델 (main_v2)  ─┐                         │ 예: 샛길 모델로 전환, 마지막 막힘 후 5초 유지
+                      └─▶ 샛길 모델 (side_v1)  ─┴─▶ 고른 모델의 (x, y) ◀──┘ 아니오: 직진 모델
+                                                     │
+                                       LiveDemo 조향식 → 좌/우 모터
+```
+
+| 구성 | 파일 | 역할 |
+|---|---|---|
+| 직진 모델 | `jetank_models/cone_avoidance/main_v2.pth` | 본선 따라가기 (+ 샛길에서 본선으로 합류) |
+| 샛길 모델 | `jetank_models/cone_avoidance/side_v1.pth` | 샛길 입구 ~ 합류까지 |
+| 충돌 감지 모델 | `jetank_models/cone_avoidance/block_near.pth` | 직진 경로 앞 콘 + 갈림 입구 12 cm 이내 = 막힘 (지금 꺾어야 할 때만) |
+| 트래픽콘 | `jetank_isaac/sim_cone.py` | 높이 5 cm 미니 콘, 강체 30 g |
+
+### 성능 / 평가 (한 바퀴마다 콘 배치를 바꿔 가며 연속 주행)
+
+| 평가 | 결과 |
+|---|---|
+| 어려운 배치 9가지 | 9/9 바퀴 무사고 (선에서 최대 5.2 cm) |
+| 무작위 배치 | 11/11 바퀴 무사고 (최대 5.5 cm) |
+| 최종 영상 4바퀴 | 4/4 무사고 |
+| **합계** | **24바퀴, 콘 충돌 0, 이탈 0** |
+
+충돌 감지 모델 검증: TP 17 / FP 2 / FN 1 / TN 386 (정확도 99.3%).
+
+### 실행
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_cone_avoidance.ps1                                   # 콘 배치를 바꿔 가며 평가
+powershell -ExecutionPolicy Bypass -File .\run_cone_avoidance.ps1 -Record videos\cone.mp4 -Duration 215 `
+    -Cones "seq:red=L,blue=L,green=R;red=R,blue=R,green=L;red=none,blue=L,green=L;red=L,blue=none,green=R"
+```
+콘 배치: `red/blue/green = L | R | none` (진행 방향 기준 왼쪽/오른쪽 가지. 빨강·파랑은 L=본선, 초록은 R=본선).
+녹화 영상 위에 지금 직진/샛길 모델 중 무엇으로 달리는지와 막힘 확률이 표시됩니다.
+
+### 성공까지 핵심 3가지 (자세한 12단계 기록: [docs/CONE_AVOIDANCE.md](docs/CONE_AVOIDANCE.md))
+1. **역할별 모델 분리**: 한 모델에 "본선/샛길 조향 + 막힘 판단"을 묶었을 때는 보강할 때마다 다른 역할이 흔들렸음 (9바퀴 중 최대 2바퀴 성공). 분리 후 24/24.
+2. **충돌 감지 정답 = "지금 꺾어야 할 때만"**: 처음엔 "앞 45 cm 안에 콘"을 막힘으로 가르쳐 꺾을 필요 없는 장면까지 막힘이 됐음. 학습 전에 정답 기준을 모범 주행으로 먼저 검증.
+3. **차체 길이(19 cm) 고려**: 판단은 맞는데 샛길 입구에서 덜 꺾으면 앞 모서리가 옆 가지 콘을 스침 → 모범 주행에 "콘 반대쪽 1.5 cm 비켜 달리기"를 넣어 가르침. 그리고 직진 모델에 **샛길 → 본선 합류** 장면을 포함 (파랑 샛길 끝이 곧바로 초록 X자 교차점이라 필요).
+
+### 새 옵션 (`jetank_isaac.py`, road 시나리오)
+
+| 옵션 | 설명 |
+|---|---|
+| `--expert 1/2/3` | 1 = 모범 주행(pure pursuit), 2 = 정답 라벨을 조향식에 그대로(라벨 기준 검증), 3 = DAgger (모델 운전 + 모범 주행 정답) |
+| `--collect DIR` | 수집 (이미지 + 라벨). `--label_mode steer` 겨냥점 라벨 |
+| `--track_log CSV` | 매 프레임 위치·이탈·모델 출력 기록 |
+| `--route 1 --heads ms` | 갈림 + 콘 회피 모드 (본선/샛길) |
+| `--split 직진,샛길,감지` | 역할별 모델 3개 |
+| `--cone_cfg` | `random`, `cycle`(27가지 순환), `seq:...`(바퀴별 지정), `red=L,blue=R,green=none` |
+| `--cone_hold`, `--near_junction`, `--avoid_margin`, `--fork_bias` | 샛길 유지 시간, 막힘 기준 거리, 비켜 달리기 거리, 갈림 앞 시작 비율 |
+| `--slick_body`, `--arm_pose` | 차체 마찰 0, 주행 중 팔 자세 |
+
+## 12. 한계와 개선할 점
+
+- **실물 검증 전**: 모든 수치는 시뮬레이터 결과입니다. 실물은 조명·카메라 노이즈·바닥 반사·모터 응답이 달라서, 시뮬 모델을 실물 데이터 소량으로 추가 학습(파인튜닝)하는 것을 권장합니다.
+- **매트 크기 추정**: 매트 1.4 m 는 사진에서 추정한 값입니다. 실측해서 `--mat` 으로 맞추면 빨강 갈림의 여유(현재 콘–차체 간격 거의 0)가 정확해집니다. 실제 콘이 5 cm 보다 크면 빨강 갈림은 샛길로도 못 지나갈 수 있습니다.
+- **평가 횟수**: 콘 회피 24바퀴, 도로 주행은 조건별 1회씩입니다. 조명·바닥(웹 UI 장면 도구) 변화를 넣은 평가와 반복 횟수를 늘리면 더 확실해집니다.
+- **샛길 유지 시간 5초는 속도 0.08 m/s 기준**: 속도를 바꾸면 `--cone_hold` 도 샛길 길이/속도에 맞게 바꿔야 합니다. 시간 대신 "합류 감지"를 학습시키면 속도에 덜 민감해집니다.
+- **모델 3개를 매 프레임 실행**: GPU 에서는 문제없지만 Jetson Nano 에서는 느릴 수 있습니다. 백본(resnet18) 하나에 출력 머리 3개를 붙이고 머리만 따로 학습하거나, TensorRT 로 변환하는 방법이 있습니다.
+- **시뮬 2개 동시 시작 시 충돌**: URDF 메시 변환 폴더가 겹쳐 하나가 죽습니다. 병렬 수집은 60~80초 간격으로 띄우세요.
+- **콘 외 장애물**: 지금은 트래픽콘만 학습했습니다. 웹 UI 장면 도구의 상자·사람 등으로 데이터를 늘리면 일반 장애물로 확장할 수 있습니다.
+
+---
+
 ## 문제 해결
 
 | 증상 | 해결 |
@@ -332,6 +462,9 @@ Jetson Nano 의 JetBot/JETANK 이미지(`jetbot`, `SCSCtrl` 패키지)에서 실
 | Isaac 을 두 개 켰더니 죽음 | URDF 메시 변환 폴더가 겹칩니다. 한 번에 하나만 실행 |
 | 학습이 CPU 로 돌아 느림 | `-WithTorch` 로 CUDA PyTorch 설치 후 `JETANK_TRAIN_PY` 지정 (4-2 참고) |
 | `--scenario road` 가 모델을 안 씀 | `jetank_models\` 에 `.pth` 가 있는지, `--model` 경로 확인 (없으면 OpenCV 선 추종으로 대체) |
+| 모델이 커브에서 덜 꺾고 밀려남 | (이 브랜치에서 수정) 바퀴 마찰 결합이 평균이라 회전이 1/4 만 나오던 문제. 마찰 재질 `frictionCombineMode = min` 적용 |
+| 급커브에서 반대 방향으로 꺾음 | 목표점 y 가 0.5 를 넘으면 조향식 `atan2(x, (0.5-y)/2)` 분모가 음수가 됨. 라벨의 y 를 0.3 이하로 |
+| 웹 UI 추론에서 새 모델이 잘 안 달림 | 학습 때 카메라 틸트는 0.35 rad(약 20° 아래). 웹 UI 의 HOME(0°)과 다르니 Y/H 로 카메라를 맞추기 |
 
 ## 모델링 메모
 
