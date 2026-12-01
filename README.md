@@ -17,6 +17,7 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 
 - 조명 7종(기본·밝음·어두움·노란빛·푸른빛·낮은 해·스포트라이트) 모두 두 바퀴 완주, 평균 이탈 0.45~0.50 cm (기존 모델은 2/7)
 - 실행: `powershell -ExecutionPolicy Bypass -File .\run_linemask.ps1 -Light dim`
+- 전후 비교 영상 (왼쪽 기존 / 오른쪽 최종): [어두움](docs/media/lighting_compare_dim.mp4) · [낮은 해](docs/media/lighting_compare_low_sun.mp4) · [스포트라이트](docs/media/lighting_compare_spot.mp4) · [조명 7종 합본](docs/media/lighting_7lights_3x.mp4)
 
 ## 이전 브랜치(`feature/real-robot-sim`)에서 추가된 것
 

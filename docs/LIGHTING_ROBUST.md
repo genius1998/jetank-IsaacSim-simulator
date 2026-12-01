@@ -18,6 +18,15 @@
 
 실행: `powershell -ExecutionPolicy Bypass -File .\run_linemask.ps1 -Light dim -Record videos\dim.mp4`
 
+### 영상
+
+| 영상 | 내용 |
+|---|---|
+| [lighting_compare_dim.mp4](media/lighting_compare_dim.mp4) | 어두운 조명, 왼쪽 기존 sim3 (34초 이탈) / 오른쪽 최종 (완주) |
+| [lighting_compare_low_sun.mp4](media/lighting_compare_low_sun.mp4) | 낮은 해(긴 그림자), 왼쪽 31초 이탈 / 오른쪽 완주 |
+| [lighting_compare_spot.mp4](media/lighting_compare_spot.mp4) | 스포트라이트, 왼쪽 20초 이탈 / 오른쪽 완주 |
+| [lighting_7lights_3x.mp4](media/lighting_7lights_3x.mp4) | 최종 모델, 조명 7종 각 두 바퀴 (3배속, 카메라 + 선 검출 표시) |
+
 ## 구조
 
 ```
@@ -44,7 +53,7 @@
 | 8 | 이탈 직전 프레임 분석 | **진짜 원인** | 그 코너에서 **로봇 팔 그림자**가 화면 왼쪽에 크게 드리우고, 1단계가 이를 선으로 오인 → "오른쪽 진짜 선 + 왼쪽 가짜 선" 으로 조향이 흔들림 |
 | 9 | 그림자 장면(코너 앞 수집분, 정답 마스크 포함)으로 1단계 재학습 + 2단계를 새 검출 결과에 맞춰 재학습 | **7/7 완주** | |
 
-![이탈 직전: 팔 그림자를 선으로 오인 (오른쪽 마스크의 왼쪽 흰 조각)](media/lighting_arm_shadow.jpg)
+![같은 코너 39~42초. 위: 수정 전 (팔 그림자를 선으로 오인, 선 그림 왼쪽의 흰 조각) / 아래: 수정 후](media/lighting_shadow_evidence.jpg)
 
 ## 교훈
 
