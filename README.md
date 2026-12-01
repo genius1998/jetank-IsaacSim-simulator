@@ -13,11 +13,29 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 
 `feature/real-robot-sim` 위에, **조명이 바뀌어도 달리는 도로 자율주행 (선 검출 + 조향 분리)** 을 더했습니다 → [14장](#14-조명이-바뀌어도-달리는-도로-자율주행-선-검출--조향-분리), 자세히: [docs/LIGHTING_ROBUST.md](docs/LIGHTING_ROBUST.md)
 
-![어두운 조명에서 선 검출 + 조향](docs/media/lighting_dim_linemask.gif)
-
 - 조명 7종(기본·밝음·어두움·노란빛·푸른빛·낮은 해·스포트라이트) 모두 두 바퀴 완주, 평균 이탈 0.45~0.50 cm (기존 모델은 2/7)
 - 실행: `powershell -ExecutionPolicy Bypass -File .\run_linemask.ps1 -Light dim`
-- 전후 비교 영상 (왼쪽 기존 / 오른쪽 최종): [어두움](docs/media/lighting_compare_dim.mp4) · [낮은 해](docs/media/lighting_compare_low_sun.mp4) · [스포트라이트](docs/media/lighting_compare_spot.mp4) · [조명 7종 합본](docs/media/lighting_7lights_3x.mp4)
+
+### 같은 조명, 전후 비교 (왼쪽: 기존 sim3 → 이탈 / 오른쪽: 선 검출 + 조향 → 완주)
+
+**어두운 조명** (기존: 34초부터 이탈, 최종: 평균 0.47 cm 완주)
+
+![어두운 조명 전후 비교](docs/media/lighting_compare_dim.gif)
+
+**낮은 해 · 긴 그림자** (기존: 31초 이탈, 최종: 평균 0.50 cm 완주)
+
+![낮은 해 전후 비교](docs/media/lighting_compare_low_sun.gif)
+
+원본 영상: [어두움](docs/media/lighting_compare_dim.mp4) · [낮은 해](docs/media/lighting_compare_low_sun.mp4) · [스포트라이트](docs/media/lighting_compare_spot.mp4) · [최종 모델 조명 7종 합본](docs/media/lighting_7lights_3x.mp4)
+
+### 마지막 원인: 로봇 팔 그림자를 선으로 검출
+
+왼쪽 아래 코너(39~42초)에서 로봇 팔 그림자가 카메라 왼쪽에 드리웁니다. 각 칸의 왼쪽은 카메라, 오른쪽은 1단계가 검출한 선입니다.
+
+- **위 (수정 전)**: 진짜 선(오른쪽) 말고 **왼쪽에 흰 조각**이 생깁니다. 그림자를 선으로 검출한 것이고, 조향이 좌우로 흔들려 매트 밖으로 나갔습니다.
+- **아래 (그림자 장면을 정답과 함께 넣어 다시 학습)**: 같은 그림자가 카메라에 있어도 **진짜 선만** 검출하고, 코너를 제때 꺾습니다.
+
+![그림자 오인 전후 비교](docs/media/lighting_shadow_evidence.jpg)
 
 ## 이전 브랜치(`feature/real-robot-sim`)에서 추가된 것
 
