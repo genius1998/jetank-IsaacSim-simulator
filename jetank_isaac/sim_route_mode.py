@@ -108,8 +108,18 @@ class RouteMode:
             self.model = SplitModels(a.split)  # 직진, 샛길, 충돌감지 순서
         else:
             self.model = RouteModel(a.model) if (a.expert in (0, 3) and a.model) else None
+        # 라벨의 조향 역산 계수: 조향값 st 일 때 각속도 w = -k_turn * st / 0.12
+        #   이상적 모터: k_turn = 2 * max_wheel_speed, 속도 = speed_gain * max_wheel_speed
+        #   --label_real 1: 실물 프로필 모터 (데드밴드 위 기울기 vmax/(1-d), 궤도 회전 효율) 기준으로 역산
+        self.k_turn, self.v_lab = 2 * a.max_wheel_speed, a.speed_gain * a.max_wheel_speed
+        if getattr(a, 'label_real', 0):
+            d = a.real_deadband
+            vmax = a.real_v015 * (1 - d) / max(0.15 - d, 1e-3)
+            self.k_turn = 2 * vmax / (1 - d) * a.real_turn_eff
+            self.v_lab = max(a.speed_gain - d, 0.0) / (1 - d) * vmax
+            print(f'[route] labels for real motors: k_turn {self.k_turn:.3f} (ideal {2 * a.max_wheel_speed:.3f}), v {self.v_lab:.3f} m/s', flush=True)
         self.real = None
-        if a.real and a.expert in (0, 3):  # 실물 프로필은 모델이 운전할 때만 (전문가 주행은 정답이므로 그대로)
+        if a.real and a.expert in (0, 3, 4):  # 실물 프로필은 모델이 운전할 때만 (전문가 주행은 정답이므로 그대로)
             from sim_realism import RealProfile
             self.real = RealProfile(a, rng)
         self.writer = None
@@ -192,7 +202,7 @@ class RouteMode:
                 continue
             p, _ = self.cones[k].get_world_pose()
             if math.hypot(p[0] - self.cone_home[fk][0], p[1] - self.cone_home[fk][1]) > 0.01 or p[2] > 0.01 or p[2] < -0.005:
-                if fk not in self.hits and self.a.expert == 0:
+                if fk not in self.hits and self.a.expert in (0, 4):
                     rp, _ = self.robot.get_world_pose()
                     print(f'[route] HIT {fk} cone at {np.round(p, 3).tolist()} (home {self.cone_home[fk]}) robot {np.round(rp, 3).tolist()} seg={self.loc} head={self.head}', flush=True)
                 self.hits.add(fk)
@@ -256,7 +266,7 @@ class RouteMode:
         for h in ('L', 'R'):
             tgt, tseg = self.g.ahead(seg, idx, a.pp_ahead, h)
             tgt = self.margin_shift(tgt, tseg, h)
-            _, wc = pure_pursuit(rpos, ryaw, tgt, a.speed_gain * a.max_wheel_speed)
+            _, wc = pure_pursuit(rpos, ryaw, tgt, self.v_lab)
             pp = None
             for la in (a.label_ahead, a.label_ahead * 0.8, a.label_ahead * 0.6, a.label_ahead * 0.4):
                 q, _ = self.g.ahead(seg, idx, la, h)
@@ -267,7 +277,7 @@ class RouteMode:
             # y 가 0.5 를 넘으면 LiveDemo 조향식 atan2(x, (0.5-y)/2) 의 분모가 음수가 되어 조향 방향이 뒤집힌다
             # (급커브에서 가까운 대체 목표점이 화면 아래로 내려갈 때). 그래서 y 는 0.3 이하로 제한.
             ly = min(self.proj.to_xy(*pp)[1], 0.3) if ok else 0.3
-            ang = max(-1.3, min(1.3, -wc * 0.12 / (2 * a.max_wheel_speed * a.steering_gain)))
+            ang = max(-1.3, min(1.3, -wc * 0.12 / (self.k_turn * a.steering_gain)))
             lx = max(-1.0, min(1.0, (0.5 - ly) / 2.0 * math.tan(ang)))
             out[h] = (lx, ly, wc, self.g.blocked(seg, idx, h, cl), ok)
         # 화면 속 가장 가까운(화면 아래쪽) 콘 위치: (보임 0/1, u, v) ∈ [-1, 1]
@@ -343,9 +353,15 @@ class RouteMode:
         else:  # 모델 운전 (평가, DAgger)
             if self.real is not None:
                 fish = self.real_fish  # 지연·노이즈 섞인 영상으로 판단
-            (xl, yl), (xr, yr), pL, pR = self.model(fish)
+            if a.expert == 4:  # '완벽한 모델': 정답 라벨을 모델 출력 자리에 넣어 실물 프로필(지연·모터)로 달려 봄 (라벨 검증용)
+                hm, hs = ms_m, ms_s
+                (xl, yl), (xr, yr) = lab[hm][:2], lab[hs][:2]
+                pL, pR = float(lab['near'] and not lab[hs][3]), 0.0
+                cone = None
+            else:
+                (xl, yl), (xr, yr), pL, pR = self.model(fish)
+                cone = self.model.cone
             bl, br = pL > 0.5, pR > 0.5
-            cone = self.model.cone
             if a.heads == 'ms':
                 ms_out = ((xl, yl), (xr, yr), pL)  # 본선 조향, 샛길 조향, 본선 막힘 확률
                 bl = br = False                     # 아래 L/R 판단은 끄고, 맨 끝에서 본선/샛길 규칙으로 덮어씀
@@ -388,7 +404,9 @@ class RouteMode:
                 # 규칙 (사용자 제안): 본선 앞에 콘이 있으면 샛길, 없으면 본선. 샛길을 고르면 cone_hold 초 동안 유지
                 (xm, ym), (xs, ys), pM = ms_out
                 self.last_pM = pM
-                if pM > 0.5:
+                if pM > 0.5 and (getattr(a, 'hold_mode', 'refresh') == 'refresh' or self.hold <= 0):
+                    # refresh: 막힘이 보이는 동안 계속 연장 / rise: 처음 막힘을 본 순간부터 cone_hold 초만 (샛길 위에서 콘이
+                    # 계속 보여도 연장하지 않음 → 샛길 끝의 다음 갈림까지 샛길 모델이 이어지는 것을 막음)
                     self.hold = a.cone_hold
                 use_side = self.hold > 0
                 x, y = (xs, ys) if use_side else (xm, ym)
@@ -403,7 +421,7 @@ class RouteMode:
                 v, w = self.rfm.motors_to_twist(lm, rm, a.max_wheel_speed, 0.12)
         self.drive(v, max(-3.0, min(3.0, w)))
         self.stuck = (getattr(self, 'stuck', 0.0) + dt) if v < 0.01 else 0.0
-        if a.expert == 0 and (line_d > 0.12 or self.stuck > 4.0):  # 선을 놓침 / 양쪽 다 막혔다고 멈춤 → 기록하고 시작 위치로
+        if a.expert in (0, 4) and (line_d > 0.12 or self.stuck > 4.0):  # 선을 놓침 / 양쪽 다 막혔다고 멈춤 → 기록하고 시작 위치로
             why = 'off_track_seg' if line_d > 0.12 else 'stuck_seg'
             print(f'[route] {"OFF TRACK" if line_d > 0.12 else "STUCK"} at t={t:.1f} seg={seg} cones={self.cone_cfg}', flush=True)
             self.laps.append({'cones': dict(self.cone_cfg), 'hits': sorted(self.hits), 'off_track_seg': seg} if why == 'off_track_seg'

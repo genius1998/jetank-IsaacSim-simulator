@@ -9,7 +9,16 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 |---|---|
 | ![views](docs/media/free_camera_test.jpg) | ![fisheye](docs/media/camera_fisheye_224.png) |
 
-## 이 브랜치(`feature/real-robot-sim`)에서 추가된 것
+## 이 브랜치(`feature/lighting-robust`)에서 추가된 것
+
+`feature/real-robot-sim` 위에, **조명이 바뀌어도 달리는 도로 자율주행 (선 검출 + 조향 분리)** 을 더했습니다 → [14장](#14-조명이-바뀌어도-달리는-도로-자율주행-선-검출--조향-분리), 자세히: [docs/LIGHTING_ROBUST.md](docs/LIGHTING_ROBUST.md)
+
+![어두운 조명에서 선 검출 + 조향](docs/media/lighting_dim_linemask.gif)
+
+- 조명 7종(기본·밝음·어두움·노란빛·푸른빛·낮은 해·스포트라이트) 모두 두 바퀴 완주, 평균 이탈 0.45~0.50 cm (기존 모델은 2/7)
+- 실행: `powershell -ExecutionPolicy Bypass -File .\run_linemask.ps1 -Light dim`
+
+## 이전 브랜치(`feature/real-robot-sim`)에서 추가된 것
 
 `feature/cone-avoidance` 위에, **실물 JETANK 와 비슷한 화면·물리 설정**을 더했습니다 → [13장](#13-실물-jetank-와-비슷한-화면물리), 자세히: [docs/REAL_ROBOT_SIM.md](docs/REAL_ROBOT_SIM.md)
 
@@ -481,6 +490,24 @@ powershell -ExecutionPolicy Bypass -File .\run_cone_avoidance.ps1 -Record videos
 
 한계: 궤도 미끄러짐·지연·모터 응답은 추정치입니다. 실물로 "모터 0.15 로 3초 직진 거리", "왼쪽 0.3·오른쪽 0 으로 3초 회전 각도", "처음 움직이는 모터값" 을 재면
 `--real_v015`, `--real_turn_eff`, `--real_deadband` 를 실측값으로 바꿀 수 있습니다. 기존 콘 회피 모델은 이 설정에서 9바퀴 중 6바퀴 무사고라서, 이 설정으로 다시 학습하는 것이 다음 단계입니다.
+
+## 14. 조명이 바뀌어도 달리는 도로 자율주행 (선 검출 + 조향 분리)
+
+기존 모델은 한 가지 조명에서만 학습해서 어두움·노란빛·그림자에서 이탈했습니다. 모델을 **1단계 선 검출(ResNet18 + U-Net)** 과
+**2단계 조향(선 마스크만 보는 작은 CNN, 조향 각도 출력)** 으로 나눠, 조명 7종 모두 두 바퀴를 평균 0.45~0.50 cm 로 완주합니다.
+자세한 과정: [docs/LIGHTING_ROBUST.md](docs/LIGHTING_ROBUST.md)
+
+| 조명 | 기존 sim3 | 최종 |
+|---|---|---|
+| 기본 / 밝음 | 0.7 cm 완주 | 0.46 / 0.45 cm 완주 |
+| 어두움 / 노란빛 / 푸른빛 | 34초 / 42초 / 42초 이탈 | 0.47 / 0.46 / 0.49 cm 완주 |
+| 낮은 해(그림자) / 스포트라이트 | 31초 / 20초 이탈 | 0.50 / 0.46 cm 완주 |
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_linemask.ps1 -Light dim -Record videos\dim.mp4
+```
+
+모델: `jetank_models/lighting/lineseg_v3.pth` (선 검출), `jetank_models/lighting/maskangle_v3.pth` (조향).
 
 ---
 
