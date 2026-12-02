@@ -9,7 +9,21 @@ Jetson Nano 기반 **Waveshare JETANK** 로봇(궤도 차체 + 4축 팔 + 그리
 |---|---|
 | ![views](docs/media/free_camera_test.jpg) | ![fisheye](docs/media/camera_fisheye_224.png) |
 
-## 이 브랜치(`feature/lighting-robust`)에서 추가된 것
+## 이 브랜치(`feature/real-env-disturb`)에서 추가된 것
+
+`feature/lighting-robust` 위에, **실제 환경 방해 요소 속 자율주행 평가**를 더했습니다 (추가 학습 없음) → 자세히: [docs/REAL_ENV_DISTURB.md](docs/REAL_ENV_DISTURB.md)
+
+매트 빛 반사, 접힌 자국, 주름·들뜸, 먼지·얼룩·검은 신발 자국, 매트 밖 물건과 검은 케이블, 그 그림자, 지나가는 사람의 큰 그림자를 **한꺼번에** 넣은 환경에서
+조명 강건 모델(선 검출 + 조향)이 **두 바퀴를 완주**했습니다 (평균 이탈 0.46 cm, 최대 1.7 cm, 방해 요소 없을 때와 같은 수준).
+
+![모든 방해 요소를 넣은 환경에서 주행 (오른쪽 패널 위: 로봇 카메라, 아래: 선 검출)](docs/media/disturb_all.gif)
+
+- 전체 영상 (두 바퀴): [docs/media/disturb_all_2laps.mp4](docs/media/disturb_all_2laps.mp4)
+- 실행: `powershell -ExecutionPolicy Bypass -File .\run_disturb.ps1 -Record videos\disturb.mp4`
+
+![주요 장면: 사람 그림자가 매트를 가로질러도 선 검출에는 선만 남음](docs/media/disturb_frames.jpg)
+
+## 이전 브랜치(`feature/lighting-robust`)에서 추가된 것
 
 `feature/real-robot-sim` 위에, **조명이 바뀌어도 달리는 도로 자율주행 (선 검출 + 조향 분리)** 을 더했습니다 → [14장](#14-조명이-바뀌어도-달리는-도로-자율주행-선-검출--조향-분리), 자세히: [docs/LIGHTING_ROBUST.md](docs/LIGHTING_ROBUST.md)
 

@@ -9,6 +9,7 @@ road_following 추론/조향)을 그대로 가져와서 같은 시나리오를 I
   python jetank_isaac.py --scenario road --route 1 --heads ms --split jetank_models/cone_avoidance/main_v2.pth,jetank_models/cone_avoidance/side_v1.pth,jetank_models/cone_avoidance/block_near.pth --cone_cfg cycle   # 트래픽콘 회피
   python jetank_isaac.py --scenario road --model jetank_models/best_steering_model_xy_test.pth --speed_gain 0.15 --look real --fish_fov 120 --camera_tilt 0.35 --real 1 --real_noise 0 --view real   # 실물과 비슷한 화면·물리
   python jetank_isaac.py --scenario road --linemask jetank_models/lighting/lineseg_v3.pth,jetank_models/lighting/maskangle_v3.pth --light dim   # 선 검출 + 조향 (조명 강건)
+  python jetank_isaac.py --scenario road --linemask jetank_models/lighting/lineseg_v3.pth,jetank_models/lighting/maskangle_v3.pth --disturb all --video_layout side   # 실제 환경 방해 요소
 venv 의 python 으로 실행: %USERPROFILE%\\isaacsim_venv\\Scripts\\python.exe
 """
 import argparse
@@ -112,6 +113,8 @@ ap.add_argument('--cc_filter', type=int, default=0, help='선 마스크: 화면 
 ap.add_argument('--clip_y', type=float, default=1.0, help='도로 모델 추론: 목표점 y 상한 (0.3 권장, 1 = 제한 없음)')
 ap.add_argument('--rule_row', type=float, default=0.0, help='규칙 조향: 겨냥 높이 (화면 y, -1 위 ~ 1 아래)')
 ap.add_argument('--linemask', default='', help='선 검출 + 조향 분리 모델: "seg.pth,steer.pth" (sim_linemask.py)')
+ap.add_argument('--video_layout', choices=['overlay', 'side'], default='overlay', help='녹화: side = 로봇 카메라·선 검출을 주행 화면 오른쪽 패널로 분리')
+ap.add_argument('--disturb', default='', help='방해 요소: glare,fold,wrinkle,dirt,objects,person 또는 all (sim_disturb.py)')
 ap.add_argument('--light', choices=['normal', 'bright', 'dim', 'warm', 'cool', 'low_sun', 'spot', 'random'], default='normal', help='조명 프리셋 (조명 변화 평가용). random = 수집 구간마다 무작위 (도메인 랜덤화)')
 ap.add_argument('--hold_mode', choices=['refresh', 'rise'], default='refresh', help='heads ms: 샛길 유지 시간을 막힘이 보일 때마다 연장(refresh) / 처음 본 순간부터만(rise)')
 ap.add_argument('--label_real', type=int, default=0, help='route 수집: 1 = 조향 라벨을 실물 프로필 모터(--real_*) 기준으로 역산')
@@ -372,6 +375,30 @@ class Mp4Writer:
         print(f'[record] {self.path}: {self.n} frames, {os.path.getsize(self.path) / 1e6:.1f} MB', flush=True)
 
 
+PANEL_W = 350
+
+
+def compose_side(main_bgr, inset_bgr, title, t, mask=None):
+    """주행 화면은 가리지 않고, 오른쪽 패널에 로봇 카메라(위)와 선 검출 결과(아래)."""
+    import cv2
+    f = compose(main_bgr, None, title, t)
+    h = f.shape[0]
+    pnl = np.full((h, PANEL_W, 3), 32, np.uint8)
+    s, m = 310, 20
+    items = [('robot camera (224x224 fisheye)', inset_bgr)]
+    if mask is not None:
+        items.append(('detected line (stage 1)', mask if mask.ndim == 3 else cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)))
+    y = 14
+    for label, im in items:
+        cv2.putText(pnl, label, (m, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1, cv2.LINE_AA)
+        y += 28
+        if im is not None:
+            pnl[y:y + s, m:m + s] = cv2.resize(im, (s, s))
+        cv2.rectangle(pnl, (m - 1, y - 1), (m + s, y + s), (200, 200, 200), 1)
+        y += s + 14
+    return np.hstack([f, pnl])
+
+
 def compose(main_bgr, inset_bgr, title, t, mask=None):
     import cv2
     f = main_bgr.copy()
@@ -440,6 +467,13 @@ def main():
         sp.CreateRadiusAttr(li[5][2])
         UsdGeom.Xformable(sp.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(*li[5][0]))
     print(f'[isaac] light preset {args.light}: dome {li[0]} sun {li[2]}', flush=True)
+    disturb = None
+    if args.disturb:  # 실제 환경 방해 요소 (매트 반사·접힘·주름·먼지·얼룩, 주변 물체·그림자, 지나가는 사람)
+        import tempfile
+        from sim_disturb import Disturb
+        disturb = Disturb(stage, args, np.random.default_rng(args.seed + 3000), sun, dome,
+                          os.path.join(args.pkg, 'models', 'ssafy_mat', 'materials', 'ssafy_mat.png'),
+                          os.path.join(tempfile.gettempdir(), f'jetank_mat_disturb_{os.getpid()}.png'))
     sun_rot = UsdGeom.Xformable(sun.GetPrim()).GetOrderedXformOps()[0]
     spot_l = UsdLux.SphereLight.Get(stage, '/World/spot')
     if args.light == 'random' and not spot_l:
@@ -639,7 +673,7 @@ def main():
     def onboard_fish(bgr):
         f = np.ascontiguousarray(apply_map(bgr, maps))
         return look(f) if look is not None else f
-    writer = Mp4Writer(args.record, 1280, 720, FPS) if args.record else None
+    writer = Mp4Writer(args.record, 1280 + (PANEL_W if args.video_layout == 'side' else 0), 720, FPS) if args.record else None
     title = 'JETANK road following (Isaac Sim)' if args.scenario == 'road' else 'JETANK pick and place (Isaac Sim)'
     if args.label:
         title = args.label
@@ -821,6 +855,8 @@ def main():
         world.step(render=True)
     t, frame_i = 0.0, 0
     while app.is_running() and t < duration:
+        if disturb is not None:
+            disturb.step(t)
         # ---- 제어
         send()
         if route is not None and t > 3.0:
@@ -1099,7 +1135,7 @@ def main():
                 tt = title
                 if route is not None and route.model is not None:  # 지금 어떤 모델로 달리는지 표시
                     tt = f'{title} | {"SIDE model (cone on main)" if route.hold > 0 else "MAIN model"} | block p={getattr(route, "last_pM", 0):.2f}'
-                writer.write(compose(main_bgr, inset, tt, t, getattr(follower, 'last_mask', None)))
+                writer.write((compose_side if args.video_layout == 'side' else compose)(main_bgr, inset, tt, t, getattr(follower, 'last_mask', None)))
         if frame_i % 150 == 0:
             pos, _ = robot.get_world_pose()
             extra = ''
