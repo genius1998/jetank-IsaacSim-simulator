@@ -125,7 +125,15 @@ def run(k,seed=0,limit=900,rec=True):
         old=DP.DrivePick._peek; dx=[float(v) for v in os.environ['INJ'].split(',')]
         def bad(self): old(self); q=self.auto.avoid; q.pose=q.pose+0; q.pose[0]+=dx[0]; q.pose[1]+=dx[1]; q.pose[2]+=dx[2]
         DP.DrivePick._peek=bad
-    p=DP.DrivePick(I().get,lambda:w.wheels(0,0),lambda ok,m:res.append((ok,m)),a,w.nudge,bus=w,log=L); T0=w.T0=vt.time(); p.start_drive(.03,speed=.18,gain=.10,trim=.15,colors=colors,cone=True); say=''; N=[0,0]; wait_=0
+    if os.environ.get('POSE'):                      # 사선에서 믿는 자리와 실제 자리를 비교해 적는다
+        op=DP.DrivePick._pose; lt=[0]
+        def ps(self,img=None):
+            q=op(self,img); z=self.auto.avoid
+            if z is not None and z.mode=='diag' and vt.time()-lt[0]>2:
+                lt[0]=vt.time(); L('[자리] 믿는 카메라 자리 %s'%(None if q is None else '%.2f %.2f %.0f'%(q[0],q[1],math.degrees(q[2]))))
+            return q
+        DP.DrivePick._pose=ps
+    p=DP.DrivePick(I().get,lambda:w.wheels(0,0),lambda ok,m:res.append((ok,m)),a,w.nudge,bus=w,log=L); T0=w.T0=vt.time(); p.start_drive(.03,speed=float(os.environ.get('SPEED','.18')),gain=.10,trim=.15,colors=colors,cone=True); say=''; N=[0,0]; wait_=0
     while p.busy and vt.time()-T0<limit:
         _t.sleep(.05); q=a.avoid.mode
         if a.enabled: N[0]+=1; N[1]+=a.fps

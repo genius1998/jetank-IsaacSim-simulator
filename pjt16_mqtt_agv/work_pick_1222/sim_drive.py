@@ -28,6 +28,7 @@ class Auto:
     def __init__(s,w): s.w=w; s.enabled=False; s.avoid=Loc(w); s.steer=DP.STEER_ZERO
     def enable(s,sp,*a): s.enabled=True; s.w.wheels(sp,sp)
     def disable(s): s.enabled=False; s.w.wheels(0,0)
+    def tune(s,sp,*a): s.w.wheels(sp,sp) if s.enabled else None
 def run(name,stop=None,speed=.25,**k):
     w=W(**k); a=Auto(w); st=[]; res=[]; p=DP.DrivePick(w.image,lambda:w.wheels(0,0),lambda ok,m:res.append((ok,m)),a,w.wheels,bus=w,log=st.append); p.start_drive(.03,speed=speed,colors='green'); t=time.time()
     while p.busy:

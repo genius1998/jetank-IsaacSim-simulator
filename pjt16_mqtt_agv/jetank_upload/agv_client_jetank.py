@@ -76,7 +76,7 @@ BROKER_HOST = "172.20.10.7"   # Raspberry Pi5 (mosquitto)
 BROKER_PORT = 1883
 KEEPALIVE = 10
 
-AGV_VER = 3                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
+AGV_VER = 4                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
 TOPIC_COMMAND = "agv/command"
 TOPIC_SENSING = "agv/sensing"
 TOPIC_STATUS = "agv/status"     # AGV online/offline (LWT)
@@ -848,12 +848,31 @@ STEER_MAX = 0.95               # 속도 대비 최대 조향
 DIAG_SPEED = 0.35              # 사선에서의 최고 속도
 LOST_SEC = 1.0                 # 사선에서 위치를 이만큼 잃으면 정지
 NEAR_F, NEAR_R = 0.24, 0.06    # 바로 앞 콘이면 정지 (갈림길을 못 알아본 경우 포함)
+BODY_W = 0.0955                # 차체 반폭 + 여유 3mm (12-23 15:10 실물: 여유가 커서 지나갈 수 있는 큐브 앞에서 멈췄음). 사선 옆의 큐브와 수거함을 볼 때 쓴다
 BOX_R, BOX_H = 0.022, 0.068      # GUI 에 그릴 콘 상자 크기 (받침 반폭, 높이). 판단에는 쓰지 않음
+MERGED_Y = 0.36                # 사선이 본선에 붙어 나란해진 뒤 (카메라 y). 여기부터는 멈춰서 집어도 된다
 REARM = 8.0                    # 갈림길을 지난 뒤 (속도 x 초) 만큼 달려야 다시 살핀다
 
 
 def _wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def looks_cone(img, u, v):
+    """콘 후보 (u, v = 받침) 둘레가 주황색인지. 빨강 큐브나 수거함을 콘으로 잘못 보는 것을 막는다"""
+    import cv2
+    u, v = int(round(u)), int(round(v))
+    import pick_vision                               # 화면이 푸르게 나올 때는 색을 되돌려서 본다
+    p = pick_vision.balance(img)[max(0, v - 14):v + 4, max(0, u - 7):u + 8]
+    if p.size == 0:
+        return False
+    h = cv2.cvtColor(p, cv2.COLOR_BGR2HSV).astype(int)
+    H, on, n = h[..., 0], (h[..., 1] >= 70) & (h[..., 2] >= 40), float(p.shape[0] * p.shape[1])
+    orange, red = (on & (H >= 6) & (H <= 28)).sum() / n, (on & ((H <= 4) | (H >= 168))).sum() / n
+    green = (on & (H >= 36) & (H <= 95)).sum() / n
+    if orange < .10 or orange < red or orange < green:
+        return False
+    return not (u < 12 and red > .10)               # 화면 왼쪽 끝은 노랗게 나와서 빨강이 주황처럼 보인다
 
 
 def _dense(P, n=300):
@@ -891,6 +910,7 @@ class DiagDriver(object):
         z = np.load(map_npz)
         self.cam = [float(v) for v in z["cam"]]
         self.loc = Localizer(z["tex"], self.cam, z["loop"])
+        self.loc_loop = z["loop"]
         c = self.loc.cand                           # 갈림길로 다가오는 자세만 찾는다 (전체 탐색은 느림)
         k = (c[:, 0] > .10) & (c[:, 0] < .48) & (c[:, 1] > .72) & (c[:, 2] > -.6) & (c[:, 2] < 1.5)
         self.all_cand, self.loc.cand = c, c[k]
@@ -911,9 +931,14 @@ class DiagDriver(object):
                     C.append((P[i, 0] - o * math.sin(h) + CAM_FWD * math.cos(h + a),
                               P[i, 1] + o * math.cos(h) + CAM_FWD * math.sin(h + a), h + a))
         self.diag_cand = np.array(C, np.float32)
+        self.want_here = None                       # 집기 코드가 넣는 함수 (매트 위치) -> 여기서 집거나 놓을 것이 있는지
+        self.things = []                            # 집기 코드가 알려 주는 큐브와 수거함 [(X, Y, 반지름)]
         self.reset()
 
     def reset(self):
+        self.pick_first = False                     # 정상 경로가 막혔는데 집을 것이 여기서 닿음: 집기 코드가 가져간다
+        self.ask_scan, self.scanned = False, False  # 사선으로 가기 전에 집기 코드가 사선 쪽을 둘러보게 한다
+        self.took = 0                               # 사선으로 돌아간 횟수
         self.mode = "road"                          # road / look / diag
         self.pose, self.err, self.t_last, self.t_ok = None, 1., None, 0.
         self.guess, self.n, self.run, self.passed = None, 0, 0., False
@@ -925,6 +950,35 @@ class DiagDriver(object):
         self.near_n, self.cones, self.hit, self.look_msg = 0, [], 0, ""
         self.cone_n, self.cone_told = 0, False      # 진행 기록용: 콘이 이어서 보인 화면 수
         self.raw, self.view = None, None            # GUI 표시용: 판단에 쓴 화면과 그 화면의 콘
+
+    def free(self):
+        """멈춰서 집거나 둘러봐도 되는지. 갈림길 확인 중과 사선 위에서는 안 된다"""
+        return self.mode == "road" or (self.mode == "diag" and self.pose is not None and
+                                        self.pose[1] < MERGED_Y and _wrap(self.pose[2]) < -1.1)
+
+    def rest(self, moved):
+        """집기 코드가 멈췄다가 이어서 달리기 직전에 부른다. moved: 그 사이에 차체를 움직였는지"""
+        self.t_last, self.cmd, self.near_n, self.raw, self.pick_first = None, (0., 0.), 0, None, False
+        if self.mode == "diag" and moved:           # 사선이 끝난 자리에서 집고 돌아옴: 도로 모델이 이어서 간다
+            self.mode, self.pose, self.passed, self.run = "road", None, True, 0.
+        elif moved:
+            self.mode, self.pose, self.guess = "road", None, None
+
+    def missed_gate(self, q):
+        """아직 길을 고르지 않았는데 갈림길 확인 자리를 지나쳐 서 있으면 물러날 거리. 아니면 0"""
+        if self.passed or self.mode != "road" or q is None:
+            return 0.
+        if GATE_X[1] - .03 < q[0] < .62 and q[1] > .74 and abs(_wrap(q[2])) < .8:
+            return min(.25, (q[0] - .37) / max(.6, math.cos(q[2])))
+        return 0.
+
+    def _thing_on(self, P):
+        """차체가 길 P 를 따라갈 때 스치는 큐브나 수거함"""
+        np = self.np
+        for X, Y, r in self.things:
+            if len(P) and float(np.hypot(P[:, 0] - X, P[:, 1] - Y).min()) < BODY_W + r:
+                return X, Y
+        return None
 
     def known(self):
         return [(c[0], c[1]) for c in self.cones]
@@ -1004,7 +1058,7 @@ class DiagDriver(object):
         raw = []
         for u, v, p in self.find(img, th):
             f, r, ok = cam_rays(self.cam, np.array([u]), np.array([v]))
-            if ok[0] and f[0] < .75:
+            if ok[0] and f[0] < .75 and looks_cone(img, u, v):
                 out.append((float(f[0]), float(r[0])))
                 raw.append((float(u), float(v), p))
         self.raw = (img, raw, out)
@@ -1118,13 +1172,15 @@ class DiagDriver(object):
     def _start_look(self, now):
         self.log("[갈림길] 도착 (%.2f, %.2f) 오차 %.3f, 콘 확인" % (self.pose[0], self.pose[1], self.err))
         self.mode, self.t_look, self.votes, self.sure, self.cmd = "look", now, [], [], (0., 0.)
-        self.checked = False
+        self.checked, self.ask_scan, self.scanned = False, False, False
         self.cones, self.near_n, self.look_msg = [], 0, "갈림길 확인 중"
         return 0., 0., "정지", "갈림길 확인 중"
 
     def _look(self, img, now, dt, speed):
         self.cmd = (0., 0.)
         wait = (0., 0., "정지", self.look_msg)
+        if self.ask_scan:                           # 집기 코드가 카메라를 돌리는 중
+            return wait
         if now - self.t_look < .3:                  # 차체가 멈추고 화면이 따라올 때까지
             return wait
         if not self._track(img, 0.):
@@ -1146,10 +1202,32 @@ class DiagDriver(object):
         n = len(self.votes)
         hits = sum(any(self._dist(self.normal, c) < ON_PATH for c in v) for v in self.votes)
         nb = hits * 2 >= n or (hits > 0 and self.prior >= 3)      # 다가오면서 이미 여러 번 본 콘이면 한 장만으로도 인정
-        db = sum(any(self._dist(self.diag, c) < ON_PATH for c in v) for v in self.sure) * 2 >= n
+        db = sum(any(self._dist(self.diag, c) < min(ON_PATH, self._dist(self.normal, c)) for c in v) for v in self.sure) * 2 >= n
         self.cones = cs
         self.votes, self.sure, self.t_look = [], [], now - .3
+        P = self.path
+        x, y = [float(t) for t in self.pose[:2]]
+        i = int(((P[:, 0] - x) ** 2 + (P[:, 1] - y) ** 2).argmin())
+        if nb and self.want_here is not None and not self.scanned:
+            self.ask_scan = True
+            return wait
+        if nb and self.want_here is not None and self.want_here(self.pose):
+            self.pick_first, self.look_msg = True, "사선으로 가기 전에 가까운 것부터"
+            return 0., 0., "정지", self.look_msg
+        near = self._thing_on(P[i:][P[i:, 1] > .42]) if nb and not db else None      # 본선에 합류하는 곳부터는 평소 달리는 길이라 보지 않는다. 멀리서 본 자리는 10cm 까지 틀린다
+        if near is not None:
+            if self.look_msg[:12] != "정상 경로에 콘, 사선":
+                self.log("[갈림길] 사선을 막는 물건: 매트 %.2f, %.2f" % near)
+            self.look_msg = "정상 경로에 콘, 사선 옆에 큐브나 수거함 (치워 주세요)"
+            return 0., 0., "정지", self.look_msg
         if nb and db:
+            if self.look_msg[:3] != "두 길":              # 처음 한 번만 자리를 남긴다
+                self.log("[갈림길] 두 길 모두 콘: 내 자리 (%.2f, %.2f, %.0f도) 오차 %.3f, 콘 %s" % (self.pose[0], self.pose[1], math.degrees(self.pose[2]), self.err, ["%.2f,%.2f" % tuple(c) for c in cs]))
+            q, e = self._search(img, self.near_cand, 5)      # 자리를 조금 잘못 알면 정상 경로의 콘이 사선 위로 보인다: 다시 찾아본다
+            if e < self.err - .01 and math.hypot(q[0] - x, q[1] - y) > .02:
+                self.log("[갈림길] 자리를 고침 (%.2f, %.2f, %.0f도) 오차 %.3f" % (q[0], q[1], math.degrees(q[2]), e))
+                self.pose, self.err = q, e
+                return wait
             self.look_msg = "두 길 모두 콘 (치워 주세요)"
             return 0., 0., "정지", self.look_msg
         self.log("[갈림길] 정상 경로 콘 %s -> %s" % ("있음" if nb else "없음", "사선 경로" if nb else "정상 경로"))
@@ -1157,6 +1235,7 @@ class DiagDriver(object):
         self.passed, self.run, self.prior = True, 0., 0
         if nb:
             self.mode, self.t_ok, self.steer, self.bias, self.hit = "diag", now, 0., 0., 0
+            self.took += 1
             self.back_until = now + BACK_SEC + 1.5 * (self.pose[0] - BACK_X) / (V_K * max(.1, min(speed, DIAG_SPEED))) if self.pose[0] > BACK_X + .01 else 0.
             return 0., 0., "사선 경로", "주행 중"
         self.mode, self.pose = "road", None
@@ -1314,7 +1393,16 @@ class AutoDriver(object):
     def __init__(self, set_motors, stop, models, import_jetbot, log=print):
         """set_motors(l, r), stop(): 모터 함수 (Agv 의 lock 을 거친다)
         models: {'main': path, 'side': path or None, 'block': path or None}"""
-        self.set_motors, self.stop_motors, self.log = set_motors, stop, log
+        self.out = (0.0, 0.0)        # 지금 바퀴에 준 출력 (집기 코드가 달린 거리를 셀 때 쓴다)
+
+        def move(left, right):
+            self.out = (left, right)
+            set_motors(left, right)
+
+        def halt():
+            self.out = (0.0, 0.0)
+            stop()
+        self.set_motors, self.stop_motors, self.log = move, halt, log
         self.paths = models
         self.import_jetbot = import_jetbot
         self.state = "대기"          # 표시용 상태 문자열
@@ -1353,8 +1441,9 @@ class AutoDriver(object):
     def start(self):
         self.th.start()
 
-    def enable(self, speed, gain=STEER_GAIN, cone=False, trim=STEER_TRIM):
-        if not self.enabled or self.paused:   # 새로 출발: 위치와 콘 기억을 처음부터 (주행 중 설정 변경이면 유지)
+    def enable(self, speed, gain=STEER_GAIN, cone=False, trim=STEER_TRIM, keep=False):
+        """keep: 집으려고 잠깐 멈췄다가 이어서 달림. 갈림길에서 정한 길을 잊지 않는다"""
+        if (not self.enabled or self.paused) and not keep:   # 새로 출발: 위치와 콘 기억을 처음부터 (주행 중 설정 변경이면 유지)
             self.fresh = True
         self.trim = max(-0.4, min(0.4, trim))
         self.gain = max(0.02, min(0.4, gain))
@@ -1918,13 +2007,13 @@ class Agv(object):
         self._pick_reload()
         old, self.pick_cmd = self.pick_cmd, (cmd, t)
         why = self.pick.home() if cmd == "arm_home" else \
-            self.pick.start_drive(v[0] / 100, v[1] / 100, v[2] / 100, *(v[3:] + [args.get("colors", ""), args.get("prio", "0") == "1"])) if tour or cmd == "drive_pick" else \
+            self.pick.start_drive(v[0] / 100, v[1] / 100, v[2] / 100, *(v[3:] + [args.get("colors", ""), args.get("prio", "0") == "1", args.get("cone", "0") == "1"])) if tour or cmd == "drive_pick" else \
             self.pick.start(v[0] / 100, v[1] / 100, v[2] / 100, args.get("aim", "1") != "0")
         if why:
             self.pick_cmd = old
         elif tour:
             self.manual_mode = False
-        self.report(cmd, t, 0 if why else 1, why or "%s 시작" % ("자동 모드: 픽앤플레이스" if tour else P.CMD_LABELS[cmd]))
+        self.report(cmd, t, 0 if why else 1, why or "%s 시작" % ("자동 모드: 픽앤플레이스%s" % (" + 트래픽콘 우회" if args.get("cone", "0") == "1" else "") if tour else P.CMD_LABELS[cmd]))
 
     def _auto_motors(self, left, right):
         with self.lock:
@@ -2063,10 +2152,7 @@ class Agv(object):
                 self.report(cmd, t, 1, "속도 %.2f, 조향 %.2f 로 바꿈" % (v[0], v[1]))
                 return
             if args.get("pick", "0") == "1":
-                if args.get("cone", "0") == "1":
-                    self.report(cmd, t, 0, "트래픽콘 우회와 픽앤플레이스를 같이 하는 주행은 준비 중")
-                else:
-                    self._pick_command(cmd, t, args)
+                self._pick_command(cmd, t, args)
                 return
             try:
                 spd = float(args.get("speed", 0.18))

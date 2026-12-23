@@ -47,8 +47,8 @@ def cmd(c,arg=''):
     a.on_message(None,None,types.SimpleNamespace(topic=C.P.TOPIC_COMMAND,payload=C.P.make_command(c,arg).encode())); print('  ',c,arg[:60],'->',a.is_finish,a.msg,'| 수동',a.manual_mode,'주행',a.auto.enabled,'집기',a.pick.busy); return a.is_finish
 B='speed=0.18;gain=0.10;trim=0.15;'
 assert cmd('mode_auto',B+'cone=1') and a.auto.cone and not a.manual_mode
-assert not cmd('mode_auto',B+'cone=1;pick=1;colors=red')
-assert cmd('mode_auto',B+'cone=0;pick=1;prio=1;colors=blue,red') and not a.auto.enabled and a.pick.got[-2:]==('blue,red',True) and not a.manual_mode
+assert cmd('mode_auto',B+'cone=1;pick=1;colors=red') and a.pick.got[-1] is True; cmd('stop'); a.pick.busy=a.pick.away=False
+assert cmd('mode_auto',B+'cone=0;pick=1;prio=1;colors=blue,red') and not a.auto.enabled and a.pick.got[-3:]==('blue,red',True,False) and not a.manual_mode
 assert not cmd('go','speed=.3') and a.pick.busy
 assert not cmd('mode_auto',B+'cone=0')
 assert cmd('stop') and not a.pick.busy

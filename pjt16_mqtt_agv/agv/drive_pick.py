@@ -60,6 +60,21 @@ K_W, STEER_ZERO = 1.5, -0.03       # 왼쪽 회전(rad/s) = -K_W * (조향 - STE
 YAWS = {"cube": (0.0, 40.0, -40.0, 70.0), "bin": (-75.0, -50.0, -90.0)}       # 멈춘 뒤 둘러볼 방향
 
 
+def off_normal(avoid, kind, X, Y):
+    """매트 위 (X, Y)가 콘 때문에 못 가는 구간(노랑 ~ 주황)에서만 닿는 자리인지"""
+    import numpy as np
+    n = avoid.normal
+    if float(np.hypot(n[:, 0] - X, n[:, 1] - Y).min()) > FAR[kind] + 0.05:
+        return False
+    L = avoid.loc_loop
+    T = np.roll(L, -1, 0) - np.roll(L, 1, 0)
+    h = np.arctan2(T[:, 1], T[:, 0])
+    go = ~((L[:, 0] > 0.36) & (L[:, 1] > 0.70)) & ~((L[:, 0] > 0.78) & (L[:, 1] > 0.34))      # 사선으로 갈 때도 지나는 본선
+    dx, dy = X - L[:, 0], Y - L[:, 1]
+    x, y = dx * np.cos(h) + dy * np.sin(h), dx * np.sin(h) - dy * np.cos(h)
+    return not (go & (x > -0.04) & (x < 0.20) & (np.abs(y) < FAR[kind])).any()
+
+
 def stop_x(kind, side, drive_yaw):
     """옆 거리 side(+ = 왼쪽)인 물체를 팔이 잡거나 놓을 수 있는 앞 위치 (최소, 최대). 없으면 None"""
     lo, hi = CUBE_R if kind == "cube" else PP.BIN_REACH
@@ -191,6 +206,11 @@ class Missed(PickError):
     """있을 자리에 가 보니 없음"""
 
 
+def gap(ox, oy):
+    """지금 차체와 (ox, oy) 사이 거리"""
+    return math.hypot(max(-0.135 - ox, ox - 0.07, 0.0), max(abs(oy) - 0.0925, 0.0))
+
+
 def clear(x, y, ox, oy, pad):
     """차체(원점이 팔 회전축인 자세 (x, y, h) 기준으로 이미 바꾼 물체 위치)와 물체 사이가 pad 넘게 떨어져 있는지"""
     dx = max(-0.135 - ox, ox - 0.07, 0.0)
@@ -272,14 +292,16 @@ class DrivePick(PickPlace):
         self.fresh, self.prio = [], False
         self.memo, self.face, self.expect, self.plans = Memo(), None, None, 0
 
-    def start_drive(self, size=0.03, dx=0.0, dz=0.0, speed=0.18, gain=0.10, trim=0.15, colors="", prio=False):
+    cone = False          # 노란 갈림길에서 콘을 보면 사선으로 우회한다
+
+    def start_drive(self, size=0.03, dx=0.0, dz=0.0, speed=0.18, gain=0.10, trim=0.15, colors="", prio=False, cone=False):
         """colors: 옮길 색들 "red,green,blue" (비우면 모두). prio: 적은 순서대로 옮긴다 (아니면 먼저 보이는 큐브부터)"""
         if self.busy:
             return "팔이 이미 움직이는 중 (정지 후 다시 누르세요)"
         self.size = max(0.015, min(0.05, size))
         self.dx, self.dz, self.aim_only = max(-0.04, min(0.04, dx)), max(-0.03, min(0.04, dz)), False
         self.tune(speed, gain, trim)
-        self.want = None
+        self.want, self.cone = None, bool(cone) and getattr(self.auto, "avoid", None) is not None
         self.colors = tuple(c for c in ORDER if c in colors.split(",")) or ORDER
         if prio:
             self.colors = tuple(sorted(self.colors, key=lambda c: colors.split(",").index(c) if c in colors.split(",") else 9))
@@ -345,7 +367,10 @@ class DrivePick(PickPlace):
         self._go({1: self.drive[1]})
         self.back, self.pose0 = [], None
         self.track, self.memo = Track(), Memo()
-        self.moved_any = False
+        self.moved_any, self.tried = False, []
+        if self.cone:
+            self.auto.avoid.reset()
+            self.auto.fresh = False
         old = [c for c in self.saved if c in self.colors]
         if len(old) == len(self.colors):
             old = []                                       # 고른 색을 모두 담았던 뒤면 처음부터 다시
@@ -466,6 +491,39 @@ class DrivePick(PickPlace):
         self._say("이미 큐브를 들고 있어서 수거함부터 찾음" if held else "빈 집게라서 큐브부터 찾음")
         return held
 
+    def _resume(self, moved=False):
+        """선을 따라 (다시) 달린다. 콘 우회를 켰으면 갈림길에서 정한 길을 이어 간다"""
+        sp, gain, trim = self.run
+        if not self.cone:
+            return self.auto.enable(sp, gain, False, trim)
+        self._fresh()
+        a = self.auto.avoid
+        a.rest(moved)
+        d = a.missed_gate(self._pose() or self.track.q)
+        if d > 0.01:                                   # 콘을 확인하지 않은 채 갈림길을 지나쳐 있음
+            self._say("갈림길에서 콘을 확인하려고 물러나는 중 (%.0fcm)" % (d * 100))
+            self._straight(-d)
+            a.rest(True)
+        self.auto.enable(sp, gain, True, trim, keep=True)
+
+    def _tell_route(self, what):
+        """갈림길에서 하는 일을 GUI 글과 로그로 남긴다. 멈춰서 집어도 되는 곳이면 True"""
+        a = self.auto.avoid
+        s = self.auto.state
+        if a.mode == "look":
+            s = "갈림길에서 트래픽콘 확인하는 중" if a.look_msg == "갈림길 확인 중" else a.look_msg
+        elif a.mode == "diag":
+            s = "정상 경로에 콘이 있어 사선 길로 우회하는 중" if s == "주행 중" else s
+        elif s == "주행 중":
+            s = ""
+        if s != self.route_msg and not (a.mode == "road" and s and s != "바로 앞에 콘"):
+            if s:
+                self._say(s)
+            elif self.route_msg:
+                self._say("선 따라 달리며 %s 찾는 중" % what)
+            self.route_msg = s
+        return a.free()
+
     def _ride(self, kind, color):
         """물체 옆에 올 때까지 선을 따라 달리고 멈춘다"""
         import numpy as np
@@ -478,7 +536,10 @@ class DrivePick(PickPlace):
         w = Watch(kind, color, self.drive[1])
         sp = self.run[0]
         last, told, odo, seen_at, zone, t_pose, q, checked = None, False, 0.0, 0.0, "", 0.0, None, []
-        self.auto.enable(sp, self.run[1], False, self.run[2])
+        self.route_msg, took, free = "", self.auto.avoid.took if self.cone else 0, True
+        if self.cone:
+            self.auto.avoid.want_here = lambda q: self._reach(kind, want, q, w.t) is not None
+        self._resume(True)
         tp = on_mat = time.time()
         try:
             while True:
@@ -488,9 +549,12 @@ class DrivePick(PickPlace):
                     raise PickError("자동 주행이 멈춤 (%s)" % (self.auto.error or self.auto.state))
                 now = time.time()
                 tp = max(tp, now - 0.6)
-                step = (now - tp) * sp * M_PER_SPEED
-                w.moved(step, -K_W * (getattr(self.auto, "steer", STEER_ZERO) - STEER_ZERO) * (now - tp))
-                odo += step
+                l, r = getattr(self.auto, "out", (sp, sp))
+                step = (now - tp) * (l + r) / 2.0 * M_PER_SPEED      # 갈림길에서 멈춰 있거나 물러나는 동안은 가지 않은 것으로 센다
+                w.moved(step, -K_W * (getattr(self.auto, "steer", STEER_ZERO) - STEER_ZERO) * (now - tp) if l or r else 0.0)
+                odo += max(0.0, step)
+                if self.cone:
+                    free = self._tell_route(what)
                 tp = now
                 sp = self._pace(w)
                 self.auto.tune(sp, self.run[1], self.run[2])
@@ -509,24 +573,29 @@ class DrivePick(PickPlace):
                         known = [k[0] for k in self.memo.known(kind, want)]
                         new = [p for p in self.fresh if p[0] == kind and p[1] in want and p[1] not in known
                                and all(math.hypot(p[2] - a, p[3] - b) > 0.12 for a, b in checked)]
-                        if new and not told:               # 찾던 색이 처음 보임: 지나치기 전에 멈춰서 제대로 본다
+                        if new and not told and free:               # 찾던 색이 처음 보임: 지나치기 전에 멈춰서 제대로 본다
                             checked.append(new[0][2:])
                             self.auto.disable()
                             self._confirm(new[0])
+                            if self.cone:
+                                self._fresh()
                             q = self._pose() or q
                             w.t = self._near(kind, want, q) or w.t
                             if not w.arrived():
-                                self.auto.enable(sp, self.run[1], False, self.run[2])
+                                self._resume()
                             tp = on_mat = now = time.time()
                 known = self.memo.known(kind, want)
-                if not told and (z != zone or odo - seen_at >= SCAN_MAX):
+                if self.cone and self.auto.avoid.took - took >= 2 and known and odo > 1.0 and free:
+                    if all(off_normal(self.auto.avoid, kind, X, Y) for _, X, Y in known) and (kind == "bin" or len(known) == len(want)):
+                        raise NotFound("%s 콘으로 막힌 길에만 있어 갈 수 없음 (콘을 치우고 다시 누르면 이어서 함)" % (what + ("가" if kind == "cube" else "이")))
+                if not told and free and (z != zone or odo - seen_at >= SCAN_MAX):
                     self.log("[PICK] 직선 입구 %s, 달린 거리 %.2fm" % (z if z != zone else "(모름)", odo))
                     zone, seen_at = z, odo
                     if not known:                          # 있는 자리를 이미 알면 멈추지 않고 간다
                         self.auto.disable()
                         self._scan(w, want)
                         if not w.arrived():
-                            self.auto.enable(sp, self.run[1], False, self.run[2])
+                            self._resume()
                         tp = on_mat = now = time.time()
                 img = self.get_image()
                 if img is not None and img is not last:
@@ -543,14 +612,27 @@ class DrivePick(PickPlace):
                     told = True
                     self._say("%s %s 발견 (앞 %.0fcm, 옆 %.0fcm), 옆까지 가는 중" % (
                         KO.get(w.t[0], w.t[0]), "큐브" if kind == "cube" else "수거함", w.t[1] * 100, abs(w.t[2]) * 100))
-                if w.arrived():
+                if self.cone and self.auto.avoid.ask_scan:
+                    self._peek()
+                    self._resume()
+                    tp = on_mat = time.time()
+                    continue
+                if self.cone and self.auto.avoid.pick_first:      # 콘 때문에 사선으로 빠지면 지나치게 되는 것: 갈림길에 멈춘 채 다가간다
+                    w.t = self._reach(kind, want, self.auto.avoid.pose, w.t) or w.t
+                    if w.t is not None:
+                        break
+                if free and w.arrived():
                     break
-                if odo > lap:
+                if odo > lap + (0.6 if told else 0.0):     # 방금 찾은 것은 옆까지 가 본다
+                    if self.cone and self.auto.avoid.took > took and known and all(off_normal(self.auto.avoid, kind, X, Y) for _, X, Y in known):
+                        raise NotFound("%s 콘으로 막힌 길에 있어 가지 못함" % "/".join(KO[k[0]] + (" 큐브는" if kind == "cube" else " 수거함은") for k in known))
                     raise NotFound("끝까지 달려도 %s 못 찾음" % (what + ("를" if kind == "cube" else "을")))
                 time.sleep(0.03)
         finally:
             self.auto.disable()
         self.found = tuple(w.t)
+        if self.cone and self.auto.avoid.pick_first:
+            self.tried.append(to_mat(self.auto.avoid.pose, w.t[1], w.t[2]))
         self.log("[PICK] 정지: %s, 계산상 앞 %.1fcm 옆 %.1fcm" % (w.t[0], w.t[1] * 100, w.t[2] * 100))
         self._sleep(0.5)
 
@@ -558,6 +640,7 @@ class DrivePick(PickPlace):
         """달리는 화면에 보인 큐브와 수거함을 모두 기억한다"""
         import numpy as np
         img, bins, self.fresh = np.ascontiguousarray(img), [], []
+        self._tell_things()
         for kind in ("bin", "cube"):
             for o in V.find(img, self.size, 0.0, V.COLORS, kind, near=0.0, far=GO_FAR[kind]):
                 if o["ok"] and not self._is_cell(q, o["x"], o["y"], o["color"], kind):
@@ -567,7 +650,44 @@ class DrivePick(PickPlace):
                     elif any(c == o["color"] and math.hypot(X - a, Y - b) < 0.09 for c, a, b in bins):
                         continue                           # 수거함의 한쪽 면을 큐브로 본 것
                     self.fresh.append((kind, o["color"], X, Y))
-                    self.memo.add(kind, o["color"], X, Y, 0.75)        # 달리는 중에는 네 번 봐야 믿는다
+                    self.memo.add(kind, o["color"], X, Y, 1.5 if self.cone and self.auto.out == (0.0, 0.0) else 0.75)        # 달리는 중에는 네 번 봐야 믿는다
+
+    def _fresh(self):
+        """카메라가 앞으로 다 돌아온 뒤에 찍힌 화면이 올 때까지 기다린다. 도는 중에 찍힌 화면으로는 자리를 틀리게 안다"""
+        self._sleep(0.2)
+        last, got, t0 = self.get_image(), 0, time.time()
+        while got < 2 and time.time() - t0 < 2.0:
+            self._sleep(0.02)
+            img = self.get_image()
+            if img is not None and img is not last:
+                last, got = img, got + 1
+
+    def _tell_things(self):
+        """사선으로 갈 때 부딪히지 않게, 기억한 것들의 자리를 갈림길 코드에 알려 준다"""
+        if self.cone:
+            self.auto.avoid.things = [(X, Y, r) for k, r in (("bin", 0.044), ("cube", 0.016)) for _, X, Y in self.memo.known(k, ORDER)]
+
+    def _peek(self):
+        """정상 경로에 콘이 있음: 사선으로 들어가기 전에 왼쪽 앞을 둘러본다. 갈림길에서는 이쪽이 화면 밖이다"""
+        a = self.auto.avoid
+        self.auto.disable()
+        self._say("정상 경로에 콘이 있어 사선 쪽을 둘러보는 중")
+        self._sleep(0.3)
+        q = tuple(float(v) for v in a.pose)
+        for y in (30.0, 70.0):
+            self._go({1: min(A.YAW_MAX, self.drive[1] + y)}, 220)
+            for k, c, fx, fy in self._look_all():
+                if not self._is_cell(q, fx, fy, c, k):
+                    X, Y = to_mat(q, fx, fy)
+                    self.memo.add(k, c, X, Y, CONFIRM)
+                    self.log("[PICK] 사선 쪽에 %s %s (매트 %.2f, %.2f)" % (KO[c], "큐브" if k == "cube" else "수거함", X, Y))
+        self._go({1: self.drive[1]}, 220)
+        self._go({1: self.drive[1]}, 60)
+        self._sleep(0.3)
+        self._tell_things()
+        self._fresh()
+        a.pose = a.pose * 0 + q      # 서 있었으니 자리는 둘러보기 전 그대로
+        a.ask_scan, a.scanned, a.votes, a.sure, a.t_look = False, True, [], [], time.time()
 
     def _confirm(self, p):
         """처음 보인 것(종류, 색, 매트 위치) 쪽으로 카메라를 돌려, 멈춘 채 다시 보고 맞으면 바로 믿는다"""
@@ -586,6 +706,15 @@ class DrivePick(PickPlace):
         self._go({1: self.drive[1]}, 220)
         self._go({1: self.drive[1]}, 60)
 
+    def _reach(self, kind, want, q, t=None):
+        """갈림길에 멈춘 자리에서 조금만 다가가면 닿는, 기억한 것 -> 따라갈 값. 이미 여기서 놓쳤던 것은 빼고"""
+        near = [(t[0],) + to_mat(q, t[1], t[2])] if t and t[3] >= CONFIRM and not self._is_cell(q, t[1], t[2], t[0], kind) else []
+        for c, X, Y in near + self.memo.known(kind, want):
+            x, y = to_body(q, X, Y)
+            if 0.0 < x < 0.34 and abs(y) < 0.30 and not any(math.hypot(X - a, Y - b) < 0.10 for a, b in self.tried):
+                return [c, x, y, CONFIRM]
+        return None
+
     def _near(self, kind, want, q):
         """기억한 것 가운데 곧 옆을 지날 것 -> 따라갈 값 [색, 앞, 옆, 본 횟수]"""
         best = None
@@ -601,7 +730,23 @@ class DrivePick(PickPlace):
         if a is None or img is None:
             return None
         import numpy as np
+        if self.cone and a.mode == "diag" and a.pose is not None:      # 사선에서는 이미 위치를 따라가고 있다
+            if self.auto.enabled and self.auto.out != (0.0, 0.0):
+                return self.track.add(tuple(float(v) for v in a.pose), time.time())
+            img = np.ascontiguousarray(img)                # 서 있을 때는 코스 전체에서 다시 찾아 확인한다. 자리가 틀리면 매트의 색 칸을 수거함으로 본다
+            (q, e), (p, e2) = a._search(img, a.all_cand, 6), a.loc.refine(a.pose, a.loc.observe(img), 8)
+            if e < e2 - 0.03 and math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
+                self.log("[PICK] 사선에서 자리를 고침 (%.2f, %.2f, %.0f도) 오차 %.2f -> (%.2f, %.2f, %.0f도) 오차 %.2f" % (p[0], p[1], math.degrees(p[2]), e2, q[0], q[1], math.degrees(q[2]), e))
+                self.track.q, a.pose = None, q
+            else:
+                a.pose = p
+            return self.track.add(tuple(float(v) for v in a.pose), time.time())
         q, e = a._search(np.ascontiguousarray(img), a.all_cand, 4)
+        k = self.track
+        if self.cone and k.q is not None and time.time() - k.t < 3.0:      # 방금 있던 자리 둘레도 비슷하게 맞으면 그쪽이 맞다 (모서리에서 엉뚱한 곳에 붙는 일이 있음)
+            p, e2 = a.loc.refine(k.q, a.loc.observe(np.ascontiguousarray(img)), 8)
+            if e2 < e + 0.04 and math.hypot(p[0] - k.q[0], p[1] - k.q[1]) < 0.09:
+                q, e = p, e2
         return self.track.add(tuple(float(v) for v in q) if e <= POSE_ERR else None, time.time())
 
     def _is_cell(self, q, x, y, color, kind):
@@ -731,7 +876,7 @@ class DrivePick(PickPlace):
         if w is None and not self.back and 0.10 < abs(fy) < FAR[kind]:
             return "turn", math.copysign(TURN_IN[0 if abs(fy) < (0.20 if kind == "cube" else 0.27) else 1], fy), o3
         if w is None:
-            raise PickError("%s 이 선에서 %s (팔 축에서 옆으로 %.1fcm, %s)" % (
+            raise (Missed if kind == "bin" and self.driving and abs(fy) > 0.15 else PickError)("%s 이 선에서 %s (팔 축에서 옆으로 %.1fcm, %s)" % (
                 "큐브" if kind == "cube" else "수거함", "너무 멂" if abs(fy) > 0.15 else "너무 가까움", abs(fy) * 100,
                 "15cm 쯤에 놓아 주세요" if kind == "cube" else "17cm 쯤에 놓아 주세요"))
         self.log("[PICK] %s 차체 기준 앞 %.1fcm 옆 %.1fcm, 닿는 앞 거리 %.1f~%.1fcm" % (kind, fx * 100, fy * 100, w[0] * 100, w[1] * 100))
@@ -753,9 +898,16 @@ class DrivePick(PickPlace):
                 for k, r in (("bin", 0.07), ("cube", 0.03)):
                     for c, X, Y in self.memo.known(k, ORDER):
                         x, y = to_body(self.now, X, Y)
-                        if (k, c) != ("cube", o[0]) and clear(0, 0, x, y, r):
+                        if (k, c) != ("cube", o[0]):
                             others.append((x, y, r))
-            p = plan(fx, fy, face, self.drive[1], others) or plan(fx, fy, face, self.drive[1], others, 10.0)
+            if self.cone and self.now is not None:         # 갈림길 옆에서 집을 때 콘 쪽으로 가지 않게
+                for X, Y in self.auto.avoid.known():
+                    x, y = to_body(self.now, X, Y)
+                    others.append((x, y, 0.06))
+            p = None
+            for k in (1.0, 0.75):                          # 길이 없으면 둘레 물건과의 여유를 조금 줄여서 다시 찾는다
+                near = [(x, y, t) for x, y, t in ((x, y, min(k * r, gap(x, y) - 0.003)) for x, y, r in others) if t > 0]      # 이미 가까운 것에는 더 가까워지지만 않게
+                p = p or plan(fx, fy, face, self.drive[1], near) or plan(fx, fy, face, self.drive[1], near, 10.0)
             self.log("[PICK] 큐브가 %s도 돌아가 있음, 앞 %.1fcm 옆 %.1fcm -> 옮길 길 %s" % (
                 "?" if self.face is None else "%+.0f" % self.face, fx * 100, fy * 100, "없음" if p is None else "%+.0f도, %+.0fcm, %+.0f도" % (p[0], p[1] * 100, p[2])))
             self.plans += 1
@@ -921,9 +1073,9 @@ class DrivePick(PickPlace):
             return None
         real = was - math.degrees(math.atan2(n[2], n[1]))
         self.log("[PICK] 돌기: 목표 %.0f도, 실제 %.0f도" % (deg, real))
-        if 0.4 < real / deg < 2.0:
+        if 0.4 < real / deg < 2.6:
             if abs(deg) >= 15.0:                           # 작은 회전은 재는 오차가 커서 도는 빠르기를 고치는 데 쓰지 않는다
-                self.turn_w = max(0.6, min(3.0, self.turn_w * real / deg))
+                self.turn_w = max(0.6, min(3.0, self.turn_w * max(0.7, min(1.4, real / deg))))      # 한 번 잘못 잰 것에 크게 끌려가지 않게 조금씩
             self.back[-1] = ("turn", real)
             if self.now is not None:
                 self.now = (self.now[0], self.now[1], self.now[2] + math.radians(deg - real))

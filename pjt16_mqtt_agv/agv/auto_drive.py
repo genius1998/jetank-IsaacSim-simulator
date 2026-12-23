@@ -112,7 +112,16 @@ class AutoDriver(object):
     def __init__(self, set_motors, stop, models, import_jetbot, log=print):
         """set_motors(l, r), stop(): 모터 함수 (Agv 의 lock 을 거친다)
         models: {'main': path, 'side': path or None, 'block': path or None}"""
-        self.set_motors, self.stop_motors, self.log = set_motors, stop, log
+        self.out = (0.0, 0.0)        # 지금 바퀴에 준 출력 (집기 코드가 달린 거리를 셀 때 쓴다)
+
+        def move(left, right):
+            self.out = (left, right)
+            set_motors(left, right)
+
+        def halt():
+            self.out = (0.0, 0.0)
+            stop()
+        self.set_motors, self.stop_motors, self.log = move, halt, log
         self.paths = models
         self.import_jetbot = import_jetbot
         self.state = "대기"          # 표시용 상태 문자열
@@ -151,8 +160,9 @@ class AutoDriver(object):
     def start(self):
         self.th.start()
 
-    def enable(self, speed, gain=STEER_GAIN, cone=False, trim=STEER_TRIM):
-        if not self.enabled or self.paused:   # 새로 출발: 위치와 콘 기억을 처음부터 (주행 중 설정 변경이면 유지)
+    def enable(self, speed, gain=STEER_GAIN, cone=False, trim=STEER_TRIM, keep=False):
+        """keep: 집으려고 잠깐 멈췄다가 이어서 달림. 갈림길에서 정한 길을 잊지 않는다"""
+        if (not self.enabled or self.paused) and not keep:   # 새로 출발: 위치와 콘 기억을 처음부터 (주행 중 설정 변경이면 유지)
             self.fresh = True
         self.trim = max(-0.4, min(0.4, trim))
         self.gain = max(0.02, min(0.4, gain))

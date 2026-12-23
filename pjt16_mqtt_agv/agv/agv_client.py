@@ -314,13 +314,13 @@ class Agv(object):
         self._pick_reload()
         old, self.pick_cmd = self.pick_cmd, (cmd, t)
         why = self.pick.home() if cmd == "arm_home" else \
-            self.pick.start_drive(v[0] / 100, v[1] / 100, v[2] / 100, *(v[3:] + [args.get("colors", ""), args.get("prio", "0") == "1"])) if tour or cmd == "drive_pick" else \
+            self.pick.start_drive(v[0] / 100, v[1] / 100, v[2] / 100, *(v[3:] + [args.get("colors", ""), args.get("prio", "0") == "1", args.get("cone", "0") == "1"])) if tour or cmd == "drive_pick" else \
             self.pick.start(v[0] / 100, v[1] / 100, v[2] / 100, args.get("aim", "1") != "0")
         if why:
             self.pick_cmd = old
         elif tour:
             self.manual_mode = False
-        self.report(cmd, t, 0 if why else 1, why or "%s 시작" % ("자동 모드: 픽앤플레이스" if tour else P.CMD_LABELS[cmd]))
+        self.report(cmd, t, 0 if why else 1, why or "%s 시작" % ("자동 모드: 픽앤플레이스%s" % (" + 트래픽콘 우회" if args.get("cone", "0") == "1" else "") if tour else P.CMD_LABELS[cmd]))
 
     def _auto_motors(self, left, right):
         with self.lock:
@@ -459,10 +459,7 @@ class Agv(object):
                 self.report(cmd, t, 1, "속도 %.2f, 조향 %.2f 로 바꿈" % (v[0], v[1]))
                 return
             if args.get("pick", "0") == "1":
-                if args.get("cone", "0") == "1":
-                    self.report(cmd, t, 0, "트래픽콘 우회와 픽앤플레이스를 같이 하는 주행은 준비 중")
-                else:
-                    self._pick_command(cmd, t, args)
+                self._pick_command(cmd, t, args)
                 return
             try:
                 spd = float(args.get("speed", 0.18))

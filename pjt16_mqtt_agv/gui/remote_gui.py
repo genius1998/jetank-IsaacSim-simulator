@@ -43,7 +43,7 @@ COL_LABELS = {"cpu_temp": "CPU℃", "gpu_temp": "GPU℃", "wifi_dbm": "Wi-Fi dBm
 
 
 COLORS = (("red", "빨강", "#d32f2f"), ("green", "초록", "#2e7d32"), ("blue", "파랑", "#1565c0"))
-BOTH_READY = False         # 트래픽콘 우회와 픽앤플레이스를 같이 켠 주행. JETANK 쪽이 준비되면 True 로 (agv_client.py 의 거절도 함께 풀 것)
+BOTH_READY = True          # 트래픽콘 우회와 픽앤플레이스를 같이 켠 주행을 할 수 있는지
 AUTO_RANGE, PICK_RANGE = (0.05, 0.35), (0.12, 0.35)      # 자동 속도 범위, 픽앤플레이스 때의 범위 (drive_pick.py 의 제한과 같게)
 LINK_POW = 0.8           # 연동: 조향 강도 = 비율 x 속도^0.8 (실물에서 잘 된 0.18:0.10 과 0.30:0.15 를 지난다)
 STYLE = """
@@ -589,8 +589,9 @@ class RemoteController(QtWidgets.QMainWindow):
         for k, b in self.bt_color.items():
             b.set_mark("" if k not in self.order else str(self.order.index(k) + 1) if seq else "✓")
         self.color_card.setVisible(pick)
-        fast = self.sp_auto.value() > (0.201 if pick else 0.301)      # 실물에서 아직 달려 보지 않은 속도
-        self.lb_range.setText(("%s까지 실물 확인, 처음엔 지켜보세요" % ("0.20" if pick else "0.30")) if fast else
+        top = 0.18 if cone and pick else 0.30        # 처음 써 볼 때 권하는 속도
+        fast = self.sp_auto.value() > top + .001
+        self.lb_range.setText("처음에는 %.2f 부터 시험해 보세요" % top if fast else
                               "큐브·수거함 앞에서는 0.20 으로 줄임" if pick else "클수록 빨리 달림 (%.2f~%.2f)" % AUTO_RANGE)
         self.lb_range.setStyleSheet("color:#b45309;" if fast else "")
         ok = True
@@ -599,7 +600,7 @@ class RemoteController(QtWidgets.QMainWindow):
         elif pick and not self.order:
             ok, txt = False, "옮길 색을 먼저 할 순서대로 눌러 주세요." if seq else "옮길 색을 하나 이상 골라 주세요."
         elif pick:
-            txt = "→ 선을 따라 달리며 %s 큐브를 옮깁니다." % (" → ".join if seq else ", ".join)(
+            txt = ("→ 콘은 사선으로 피하면서 %s 큐브를 옮깁니다." if cone else "→ 선을 따라 달리며 %s 큐브를 옮깁니다.") % (" → ".join if seq else ", ".join)(
                 names[k] for k in (self.order if seq else [c[0] for c in COLORS if c[0] in self.order]))
         else:
             txt = "→ 선을 따라 달리다가 콘이 막고 있으면 사선 길로 돌아갑니다." if cone else "→ 선만 따라 달립니다."
@@ -821,7 +822,7 @@ class RemoteController(QtWidgets.QMainWindow):
             colors = self.order if seq else [k for k, _, _ in COLORS if k in self.order]
             arg += ";pick=1;prio=%d;colors=%s;" % (seq, ",".join(colors)) + ";".join(
                 "%s=%.1f" % (k, s.value()) for k, s in self.sp_pick.items())
-            what = "픽앤플레이스 (%s)" % (" → " if seq else ", ").join(t for c in colors for k, t, _ in COLORS if k == c)
+            what = ("트래픽콘 우회 + " if self.ck_cone.isChecked() else "") + "픽앤플레이스 (%s)" % (" → " if seq else ", ").join(t for c in colors for k, t, _ in COLORS if k == c)
         self.send_cmd("mode_auto", arg, "출발: %s, 속도 %.2f, 조향 강도 %.2f" % (what, self.sp_auto.value(), self.sp_gain.value()))
 
     def apply_tuning(self):

@@ -241,13 +241,7 @@ ed('drive_pick.py',[
         self._go({1: self.drive[1]}, 60)
         self._sleep(0.3)
         self._tell_things()
-        last, got = self.get_image(), 0
-        t0 = time.time()
-        while got < 2 and time.time() - t0 < 3.0:                             # 카메라가 돌아 있을 때 찍힌 화면이 섞이지 않게 새 화면을 기다린다
-            self._sleep(0.02)
-            img = self.get_image()
-            if img is not None and img is not last:
-                last, got = img, got + 1
+        self._fresh()
         a.pose = a.pose * 0 + q      # 서 있었으니 자리는 둘러보기 전 그대로
         a.ask_scan, a.scanned, a.votes, a.sure, a.t_look = False, True, [], [], time.time()
 
@@ -282,4 +276,35 @@ def clear(x, y, ox, oy, pad):'''),
 ])
 ed('diag_route.py',[
 ('        if nb and db:\n','        if nb and db:\n            if self.look_msg[:3] != "두 길":              # 처음 한 번만 자리를 남긴다\n                self.log("[갈림길] 두 길 모두 콘: 내 자리 (%.2f, %.2f, %.0f도) 오차 %.3f, 콘 %s" % (self.pose[0], self.pose[1], math.degrees(self.pose[2]), self.err, ["%.2f,%.2f" % tuple(c) for c in cs]))\n            q, e = self._search(img, self.near_cand, 5)      # 자리를 조금 잘못 알면 정상 경로의 콘이 사선 위로 보인다: 다시 찾아본다\n            if e < self.err - .01 and math.hypot(q[0] - x, q[1] - y) > .02:\n                self.log("[갈림길] 자리를 고침 (%.2f, %.2f, %.0f도) 오차 %.3f" % (q[0], q[1], math.degrees(q[2]), e))\n                self.pose, self.err = q, e\n                return wait\n'),
+])
+ed('drive_pick.py',[
+("            return self.track.add(tuple(float(v) for v in a.pose), time.time())\n",
+"""            if self.auto.enabled and self.auto.out != (0.0, 0.0):
+                return self.track.add(tuple(float(v) for v in a.pose), time.time())
+            img = np.ascontiguousarray(img)                # 서 있을 때는 코스 전체에서 다시 찾아 확인한다. 자리가 틀리면 매트의 색 칸을 수거함으로 본다
+            (q, e), (p, e2) = a._search(img, a.all_cand, 6), a.loc.refine(a.pose, a.loc.observe(img), 8)
+            if e < e2 - 0.03 and math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
+                self.log("[PICK] 사선에서 자리를 고침 (%.2f, %.2f, %.0f도) 오차 %.2f -> (%.2f, %.2f, %.0f도) 오차 %.2f" % (p[0], p[1], math.degrees(p[2]), e2, q[0], q[1], math.degrees(q[2]), e))
+                self.track.q, a.pose = None, q
+            else:
+                a.pose = p
+            return self.track.add(tuple(float(v) for v in a.pose), time.time())
+"""),
+])
+
+ed('drive_pick.py',[
+("    def _tell_things(self):\n",'''    def _fresh(self):
+        """카메라가 앞으로 다 돌아온 뒤에 찍힌 화면이 올 때까지 기다린다. 도는 중에 찍힌 화면으로는 자리를 틀리게 안다"""
+        self._sleep(0.2)
+        last, got, t0 = self.get_image(), 0, time.time()
+        while got < 2 and time.time() - t0 < 2.0:
+            self._sleep(0.02)
+            img = self.get_image()
+            if img is not None and img is not last:
+                last, got = img, got + 1
+
+    def _tell_things(self):
+'''),
+("                            self._confirm(new[0])\n","                            self._confirm(new[0])\n                            if self.cone:\n                                self._fresh()\n"),
+("        a = self.auto.avoid\n        a.rest(moved)\n","        self._fresh()\n        a = self.auto.avoid\n        a.rest(moved)\n"),
 ])

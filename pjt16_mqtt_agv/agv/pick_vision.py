@@ -31,6 +31,29 @@ GREEN_S = 40             # 초록 큐브의 최소 S. 그늘진 옆면과 집게
 EDGE_H, EDGE_S = 8, 12   # 초록의 H 아래 끝을 왼쪽 끝에서, 최소 S 를 오른쪽 끝에서 이만큼 낮춘다
 
 
+def flat_bright(bgr, hsv):
+    """밝고 무늬 없는 곳 (흰 매트와 색 칸. 카펫은 무늬가 있어서 빠진다)"""
+    import cv2
+    import numpy as np
+    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return (hsv[..., 2] > 130) & (cv2.blur(g * g, (5, 5)) - cv2.blur(g, (5, 5)) ** 2 < 25)
+
+
+def balance(bgr):
+    """카메라의 자동 색 맞춤이 가끔 화면 전체를 푸르게 만든다 (12-23 13:46, 14:13 실물: 흰 매트의 S 가 15 -> 65).
+    흰 매트가 푸르게 보일 때만 매트가 회색이 되도록 되돌린다. 평소 화면은 그대로 둔다"""
+    import cv2
+    import numpy as np
+    b = bgr[bgr.shape[0] // 3:]
+    h = cv2.cvtColor(b, cv2.COLOR_BGR2HSV)
+    ok = flat_bright(b, h)
+    tint = ok & (h[..., 0] >= 95) & (h[..., 0] <= 125) & (h[..., 1] >= 35) & (h[..., 1] < 95)
+    if tint.mean() < 0.08 or tint.sum() < 2 * (ok & (h[..., 1] < 35)).sum():
+        return bgr
+    w = np.median(b[tint], 0)
+    return np.clip(bgr * (w.mean() / w), 0, 255).astype(np.uint8)
+
+
 def ground(u, v, h=0.0, cam=CAM):
     """화면 좌표 -> 높이 h 평면에서 카메라 기준 (앞, 오른쪽) m"""
     import numpy as np
@@ -52,6 +75,7 @@ def find(bgr, size=0.03, yaw=0.0, colors=COLORS, kind="cube", near=NEAR, far=Non
     far: 카메라에서 이 거리까지 봄(m). part: 수거함이 화면 왼쪽이나 오른쪽 끝에 잘려 보임(자리는 어림)"""
     import cv2
     import numpy as np
+    bgr = balance(bgr)
     hh, ww = bgr.shape[:2]
     hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (3, 3), 0), cv2.COLOR_BGR2HSV)
     H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
@@ -138,7 +162,7 @@ def cube_turn(bgr, o, size=0.03):
     import cv2
     import numpy as np
     x, y, w, h = o["box"]
-    k, x0, y0 = 3, max(0, x - 6), max(0, y - 6)
+    k, x0, y0, bgr = 3, max(0, x - 6), max(0, y - 6), balance(bgr)
     hsv = cv2.cvtColor(cv2.resize(bgr[y0:y + h + 6, x0:x + w + 6], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC), cv2.COLOR_BGR2HSV)
     hr, sm, _ = COLORS[o["color"]]
     m = np.zeros(hsv.shape[:2], bool)
@@ -195,12 +219,9 @@ def cube_turn(bgr, o, size=0.03):
 def mat_share(bgr):
     """화면 아래 절반에서 흰 매트(밝고 무늬 없는 곳)의 비율. 실물: 선을 잘 따라갈 때 0.15 이상, 매트를 벗어나면 0.12 이하"""
     import cv2
-    import numpy as np
-    b = bgr[bgr.shape[0] // 2:]
+    b = balance(bgr)[bgr.shape[0] // 2:]
     h = cv2.cvtColor(b, cv2.COLOR_BGR2HSV)
-    g = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    sd2 = cv2.blur(g * g, (5, 5)) - cv2.blur(g, (5, 5)) ** 2
-    return float(((h[..., 1] < 60) & (h[..., 2] > 130) & (sd2 < 25)).mean())
+    return float(((h[..., 1] < 60) & flat_bright(b, h)).mean())
 
 
 def held_pixels(bgr, color):

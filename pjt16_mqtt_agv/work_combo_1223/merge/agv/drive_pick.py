@@ -496,6 +496,7 @@ class DrivePick(PickPlace):
         sp, gain, trim = self.run
         if not self.cone:
             return self.auto.enable(sp, gain, False, trim)
+        self._fresh()
         a = self.auto.avoid
         a.rest(moved)
         d = a.missed_gate(self._pose() or self.track.q)
@@ -576,6 +577,8 @@ class DrivePick(PickPlace):
                             checked.append(new[0][2:])
                             self.auto.disable()
                             self._confirm(new[0])
+                            if self.cone:
+                                self._fresh()
                             q = self._pose() or q
                             w.t = self._near(kind, want, q) or w.t
                             if not w.arrived():
@@ -649,6 +652,16 @@ class DrivePick(PickPlace):
                     self.fresh.append((kind, o["color"], X, Y))
                     self.memo.add(kind, o["color"], X, Y, 1.5 if self.cone and self.auto.out == (0.0, 0.0) else 0.75)        # 달리는 중에는 네 번 봐야 믿는다
 
+    def _fresh(self):
+        """카메라가 앞으로 다 돌아온 뒤에 찍힌 화면이 올 때까지 기다린다. 도는 중에 찍힌 화면으로는 자리를 틀리게 안다"""
+        self._sleep(0.2)
+        last, got, t0 = self.get_image(), 0, time.time()
+        while got < 2 and time.time() - t0 < 2.0:
+            self._sleep(0.02)
+            img = self.get_image()
+            if img is not None and img is not last:
+                last, got = img, got + 1
+
     def _tell_things(self):
         """사선으로 갈 때 부딪히지 않게, 기억한 것들의 자리를 갈림길 코드에 알려 준다"""
         if self.cone:
@@ -672,13 +685,7 @@ class DrivePick(PickPlace):
         self._go({1: self.drive[1]}, 60)
         self._sleep(0.3)
         self._tell_things()
-        last, got = self.get_image(), 0
-        t0 = time.time()
-        while got < 2 and time.time() - t0 < 3.0:                             # 카메라가 돌아 있을 때 찍힌 화면이 섞이지 않게 새 화면을 기다린다
-            self._sleep(0.02)
-            img = self.get_image()
-            if img is not None and img is not last:
-                last, got = img, got + 1
+        self._fresh()
         a.pose = a.pose * 0 + q      # 서 있었으니 자리는 둘러보기 전 그대로
         a.ask_scan, a.scanned, a.votes, a.sure, a.t_look = False, True, [], [], time.time()
 
@@ -724,6 +731,15 @@ class DrivePick(PickPlace):
             return None
         import numpy as np
         if self.cone and a.mode == "diag" and a.pose is not None:      # 사선에서는 이미 위치를 따라가고 있다
+            if self.auto.enabled and self.auto.out != (0.0, 0.0):
+                return self.track.add(tuple(float(v) for v in a.pose), time.time())
+            img = np.ascontiguousarray(img)                # 서 있을 때는 코스 전체에서 다시 찾아 확인한다. 자리가 틀리면 매트의 색 칸을 수거함으로 본다
+            (q, e), (p, e2) = a._search(img, a.all_cand, 6), a.loc.refine(a.pose, a.loc.observe(img), 8)
+            if e < e2 - 0.03 and math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
+                self.log("[PICK] 사선에서 자리를 고침 (%.2f, %.2f, %.0f도) 오차 %.2f -> (%.2f, %.2f, %.0f도) 오차 %.2f" % (p[0], p[1], math.degrees(p[2]), e2, q[0], q[1], math.degrees(q[2]), e))
+                self.track.q, a.pose = None, q
+            else:
+                a.pose = p
             return self.track.add(tuple(float(v) for v in a.pose), time.time())
         q, e = a._search(np.ascontiguousarray(img), a.all_cand, 4)
         k = self.track
