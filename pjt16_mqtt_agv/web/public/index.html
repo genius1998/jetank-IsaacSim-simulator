@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PJT16 AGV 대시보드</title>
+<style>
+  .viz-root {
+    color-scheme: light;
+    --page: #f5f5f4; --surface-1: #ffffff; --border: #e3e3e0;
+    --text-primary: #191919; --text-secondary: #666666; --grid: #ececea;
+    --series-1: #257de0; --series-2: #f47230;
+    --good: #008a17; --warn: #b86e00;
+  }
+  @media (prefers-color-scheme: dark) {
+    .viz-root {
+      color-scheme: dark;
+      --page: #111111; --surface-1: #191919; --border: #2c2c2c;
+      --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #262626;
+      --series-1: #338ced; --series-2: #e76624;
+      --good: #0aac23; --warn: #d28e05;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Malgun Gothic", "NanumGothic", system-ui, sans-serif; }
+  .viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh; padding: 20px 24px 32px; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--text-secondary); font-size: 13px; }
+  .controls { margin-left: auto; display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text-secondary); }
+  select, button { font: inherit; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px;
+                   background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .tile .label { font-size: 12px; color: var(--text-secondary); }
+  .tile .value { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .tile .note { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+  .chart-box { position: relative; height: 220px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-secondary); font-weight: 600; }
+  .scroll { max-height: 280px; overflow: auto; }
+  .status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .err { color: var(--warn); font-size: 13px; margin-bottom: 8px; }
+  @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr); } .grid2 { grid-template-columns: 1fr; } }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: -4px 0 6px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+<div id="app" class="viz-root">
+  <header>
+    <h1>PJT16 AGV 대시보드</h1>
+    <span class="sub">Firestore · {{ info.mock ? '가짜 데이터(MOCK)' : info.project }}</span>
+    <div class="controls">
+      <span class="status"><span class="dot" :style="{background: stale ? 'var(--warn)' : 'var(--good)'}"></span>
+        {{ stale ? '데이터 갱신 없음' : '실시간' }} · {{ updatedAt }}</span>
+      <label>범위
+        <select v-model.number="limit" @change="load">
+          <option :value="30">최근 30개</option>
+          <option :value="60">최근 60개</option>
+          <option :value="200">최근 200개</option>
+        </select>
+      </label>
+      <button @click="load">새로고침</button>
+    </div>
+  </header>
+
+  <div v-if="error" class="err">⚠ {{ error }}</div>
+
+  <section class="tiles">
+    <div class="card tile"><div class="label">CPU 온도 (℃)</div><div class="value">{{ fmt(latest.cpu_temp ?? latest.num1, 1) }}</div>
+      <div class="note">GPU {{ fmt(latest.gpu_temp, 1) }}℃ · {{ latest.time ? latest.time.slice(11, 19) : '-' }}</div></div>
+    <div class="card tile"><div class="label">Wi-Fi 신호 (dBm)</div><div class="value">{{ fmt(latest.wifi_dbm ?? latest.num2, 0) }}</div>
+      <div class="note">링크 품질 {{ fmt(latest.wifi_link, 0) }}% · 평균 {{ fmt(avg('wifi_dbm'), 0) }}</div></div>
+    <div class="card tile"><div class="label">배터리 (V)</div><div class="value">{{ fmt(latest.battery_v) }}</div>
+      <div class="note">CPU {{ fmt(latest.cpu_load, 0) }}% · 메모리 {{ fmt(latest.mem_used, 0) }}%</div></div>
+    <div class="card tile"><div class="label">AGV 모드</div>
+      <div class="value">{{ latest.manual_mode === undefined ? '-' : (latest.manual_mode ? '수동' : '자동') }}</div>
+      <div class="note">마지막 명령 {{ latest.last_cmd || '-' }}</div></div>
+    <div class="card tile"><div class="label">저장된 명령 (범위 내)</div><div class="value">{{ commands.length }}</div>
+      <div class="note">센싱 {{ sensing.length }}건</div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card"><h2>온도 추이 (℃)</h2>
+      <div class="legend"><span><i style="background:var(--series-1)"></i>CPU</span><span><i style="background:var(--series-2)"></i>GPU</span></div>
+      <div class="chart-box"><canvas ref="c1" aria-label="CPU, GPU 온도 시간별 추이"></canvas></div></div>
+    <div class="card"><h2>Wi-Fi 신호 추이 (dBm, 높을수록 좋음)</h2><div class="chart-box"><canvas ref="c2" aria-label="Wi-Fi 신호 세기 시간별 추이"></canvas></div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card"><h2>명령별 사용 횟수</h2><div class="chart-box"><canvas ref="c3" aria-label="명령별 횟수"></canvas></div></div>
+    <div class="card"><h2>최근 명령 (commandData)</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>time</th><th>cmd_string</th><th>arg_string</th></tr></thead>
+        <tbody><tr v-for="c in commands" :key="c.time"><td>{{ c.time }}</td><td>{{ c.cmd_string }}</td><td>{{ c.arg_string }}</td></tr></tbody>
+      </table></div></div>
+  </section>
+
+  <section class="card"><h2>센싱 데이터 표 (sensingData)</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>time</th><th>CPU℃</th><th>GPU℃</th><th>Wi-Fi dBm</th><th>링크%</th><th>CPU%</th><th>메모리%</th><th>배터리V</th><th>모드</th><th>last_cmd</th></tr></thead>
+      <tbody><tr v-for="s in sensing" :key="s.time"><td>{{ s.time }}</td><td>{{ fmt(s.cpu_temp ?? s.num1, 1) }}</td><td>{{ fmt(s.gpu_temp, 1) }}</td>
+        <td>{{ fmt(s.wifi_dbm ?? s.num2, 0) }}</td><td>{{ fmt(s.wifi_link, 0) }}</td><td>{{ fmt(s.cpu_load, 0) }}</td><td>{{ fmt(s.mem_used, 0) }}</td>
+        <td>{{ fmt(s.battery_v) }}</td><td>{{ s.manual_mode ? '수동' : '자동' }}</td><td>{{ s.last_cmd }}</td></tr></tbody>
+    </table></div>
+  </section>
+</div>
+
+<script src="/vendor/vue/vue.global.prod.js"></script>
+<script src="/vendor/chart/chart.umd.js"></script>
+<script>
+const css = (name) => getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(name).trim();
+const charts = {};
+
+function lineChart(canvas, series) {      // series: [[label, colorVar], ...]
+  return new Chart(canvas, {
+    type: 'line',
+    data: { labels: [], datasets: series.map(([label, colorVar]) => ({ label, data: [], borderColor: css(colorVar),
+      backgroundColor: css(colorVar), borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: 0.25, spanGaps: true })) },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: { mode: 'index', intersect: false },          // 크로스헤어처럼 가장 가까운 시점 툴팁
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { color: css('--text-secondary'), maxTicksLimit: 6, maxRotation: 0 }, grid: { display: false } },
+        y: { ticks: { color: css('--text-secondary') }, grid: { color: css('--grid') } },
+      },
+    },
+  });
+}
+
+function barChart(canvas) {
+  return new Chart(canvas, {
+    type: 'bar',
+    data: { labels: [], datasets: [{ label: '횟수', data: [], backgroundColor: css('--series-1'),
+      borderRadius: { topLeft: 4, topRight: 4 }, borderSkipped: 'bottom', maxBarThickness: 36 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { color: css('--text-secondary') }, grid: { display: false } },
+        y: { beginAtZero: true, ticks: { color: css('--text-secondary'), precision: 0 }, grid: { color: css('--grid') } },
+      },
+    },
+  });
+}
+
+Vue.createApp({
+  data() { return { sensing: [], commands: [], info: {}, limit: 60, error: '', updatedAt: '-', stale: false, timer: null }; },
+  computed: { latest() { return this.sensing[0] || {}; } },
+  methods: {
+    fmt(v, d = 2) { return typeof v === 'number' ? v.toFixed(d) : (v ?? '-'); },
+    avg(k) { const a = this.sensing.map((s) => s[k]).filter((v) => typeof v === 'number');
+      return a.length ? a.reduce((x, y) => x + y, 0) / a.length : undefined; },
+    async load() {
+      try {
+        const [s, c] = await Promise.all([
+          fetch(`/api/sensing?limit=${this.limit}`).then((r) => r.json()),
+          fetch(`/api/commands?limit=100`).then((r) => r.json()),
+        ]);
+        if (s.error || c.error) throw new Error(s.error || c.error);
+        this.sensing = s; this.commands = c; this.error = '';
+        this.updatedAt = new Date().toLocaleTimeString('ko-KR');
+        this.stale = !s.length;
+        this.draw();
+      } catch (e) { this.error = 'Firestore 조회 실패: ' + e.message; }
+    },
+    draw() {
+      let asc = [...this.sensing].reverse();
+      const real = asc.filter((s) => s.cpu_temp !== undefined);   // 실제 센서 데이터가 있으면 그것만 (예전 더미 값 제외)
+      if (real.length) asc = real;
+      const labels = asc.map((s) => (s.time || '').slice(11, 19));
+      const val = (s, k, old) => s[k] ?? s[old] ?? null;     // 이전 데이터(num1/num2)도 표시
+      charts.c1.data.labels = labels;
+      charts.c1.data.datasets[0].data = asc.map((s) => val(s, 'cpu_temp', 'num1'));
+      charts.c1.data.datasets[1].data = asc.map((s) => s.gpu_temp ?? null);
+      charts.c1.update();
+      charts.c2.data.labels = labels;
+      charts.c2.data.datasets[0].data = asc.map((s) => val(s, 'wifi_dbm', 'num2'));
+      charts.c2.update();
+      const order = ['go', 'back', 'left', 'right', 'stop', 'mode_manual', 'mode_auto'];
+      const cnt = Object.fromEntries(order.map((k) => [k, 0]));
+      this.commands.forEach((c) => { cnt[c.cmd_string] = (cnt[c.cmd_string] || 0) + 1; });
+      charts.c3.data.labels = Object.keys(cnt); charts.c3.data.datasets[0].data = Object.values(cnt); charts.c3.update();
+    },
+  },
+  async mounted() {
+    charts.c1 = lineChart(this.$refs.c1, [['CPU ℃', '--series-1'], ['GPU ℃', '--series-2']]);
+    charts.c2 = lineChart(this.$refs.c2, [['Wi-Fi dBm', '--series-1']]);
+    charts.c3 = barChart(this.$refs.c3);
+    this.info = await fetch('/api/info').then((r) => r.json());
+    await this.load();
+    this.timer = setInterval(this.load, 3000);      // 3초마다 자동 갱신
+  },
+}).mount('#app');
+</script>
+</body>
+</html>

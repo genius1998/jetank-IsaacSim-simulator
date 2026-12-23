@@ -1,0 +1,17 @@
+{
+  "name": "pjt16-agv-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PJT16 AGV Web Visualization (Node.js + Vue.js + Chart.js, Firestore)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "mock": "node server.js --mock"
+  },
+  "dependencies": {
+    "chart.js": "^4.6.3",
+    "express": "^5.3.0",
+    "firebase-admin": "^14.7.0",
+    "vue": "^3.5.48"
+  }
+}

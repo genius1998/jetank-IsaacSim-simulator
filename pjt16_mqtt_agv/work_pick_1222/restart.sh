@@ -1,0 +1,2 @@
+# 내 JETANK 프로그램을 완전히 끝난 뒤 다시 켠다 (겹치면 카메라가 안 열림)
+ssh -o BatchMode=yes jetbot@172.20.10.9 'docker exec jetbot_jupyter sh -c "pkill -INT -f ^python3.*agv_client_jetank; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do pgrep -f ^python3.*agv_client_jetank >/dev/null || break; sleep 2; done"; sleep 3; docker exec -d -w /workspace/pjt16 jetbot_jupyter sh -c "python3 -u agv_client_jetank.py --broker 172.20.10.7 > agv.log 2>&1"; for i in $(seq 1 30); do sleep 4; grep -aq "준비 완료\|준비 실패\|열기 실패" ~/pjt16/agv.log && break; done; grep -a "AUTO" ~/pjt16/agv.log | tail -2' 2>/dev/null

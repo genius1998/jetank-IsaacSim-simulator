@@ -1,0 +1,18 @@
+# 키, 비밀번호
+ssafy_embedded.json
+firebase_key.json
+*.adminsdk*.json
+.env
+.env.*
+*.pem
+id_rsa*
+id_ed25519*
+# 설치 파일, 기록, 백업
+venv/
+node_modules/
+__pycache__/
+_vendor/
+jetank_upload/wheels/
+gui/logs/
+backup_*/
+*.log
