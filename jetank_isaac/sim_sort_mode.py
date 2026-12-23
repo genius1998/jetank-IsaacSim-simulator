@@ -84,9 +84,10 @@ def build_scene(world, path, cfg, rng, start):
     from isaacsim.core.api.materials import PhysicsMaterial
     pm = PhysicsMaterial('/World/pm_sortcube', static_friction=2.0, dynamic_friction=2.0)
     cubes, truth = [], {'cubes': {}, 'bins': {}, 'test': None}
-    if cfg.startswith('test'):
-        lat = float(cfg.split(':')[1]) if ':' in cfg else 0.18
-        jit = float(cfg.split(':')[2]) if cfg.count(':') >= 2 else 0.0
+    if cfg.startswith(('test', 'eval')):
+        ev = cfg.startswith('eval')
+        lat = 0.18 if ev else (float(cfg.split(':')[1]) if ':' in cfg else 0.18)
+        jit = 0.0 if ev else (float(cfg.split(':')[2]) if cfg.count(':') >= 2 else 0.0)
         cx, cy = _rel_to_world(start, (ARM_AXIS_X + 0.02, lat))
         cubes.append(('red', _add_cube(world, pm, 'red', cx, cy, start[2] + math.radians(jit))))
         truth['cubes']['red'] = (cx, cy, 'test')
@@ -94,24 +95,33 @@ def build_scene(world, path, cfg, rng, start):
         _add_bin(world, 'red', bx, by, start[2])
         truth['bins']['red'] = (bx, by)
         truth['test'] = lat
+        truth['start'] = start
+        if ev:  # "eval:N" — 한 번 켠 Isaac 안에서 큐브 위치·각도를 바꿔 가며 N 번 집기·넣기
+            truth['eval'] = int(cfg.split(':')[1]) if ':' in cfg else 40
         print(f'[sort] TEST: cube lateral {lat} m (yaw jitter {jit} deg), bin lateral -0.20 m', flush=True)
         return cubes, truth
     names = list(COLORS)
-    if cfg == 'random':
+    jitter = cfg == 'jitter'  # 색 배치 무작위 + 큐브 자리(선에서 20~30 cm, 앞뒤 ±5 cm)·각도(±45도)도 무작위
+    if cfg in ('random', 'jitter'):
         cube_cols = list(rng.permutation(names))
         bin_cols = list(rng.permutation(names))
     else:  # "cubes=red,green,blue;bins=blue,red,green" (자리 순서: left, top, bottom / 수거함 진행 순서)
         d = dict(kv.split('=') for kv in cfg.split(';'))
         cube_cols, bin_cols = d['cubes'].split(','), d['bins'].split(',')
     for (nm, xy, side, off), col in zip(CUBE_SPOTS, cube_cols):
-        x, y, yaw = _spot(path, xy, side, off, math.radians(rng.uniform(-10, 10)))
+        if jitter:
+            i0, _ = path.closest(np.array(xy))
+            xy = path.p[(i0 + int(round(rng.uniform(-0.05, 0.05) / path.step))) % len(path.p)]
+            off = rng.uniform(0.20, 0.30)
+        x, y, yaw = _spot(path, xy, side, off, math.radians(rng.uniform(-45, 45) if jitter else rng.uniform(-10, 10)))
         cubes.append((col, _add_cube(world, pm, col, x, y, yaw)))
-        truth['cubes'][col] = (x, y, nm)
+        truth['cubes'][col] = (x, y, nm, yaw - _spot(path, xy, side, off)[2], off)
     for xy, col in zip(BIN_SPOTS, bin_cols):
         x, y, yaw = _spot(path, xy, BIN_SIDE, BIN_OFF)
         _add_bin(world, col, x, y, yaw)
         truth['bins'][col] = (x, y)
-    print(f'[sort] cubes left/top/bottom = {cube_cols}, bins (along route) = {bin_cols}', flush=True)
+    print(f'[sort] cubes left/top/bottom = {cube_cols}, bins (along route) = {bin_cols}' + (' (jitter)' if jitter else ''), flush=True)
+    print('[sort] cube spots ' + str({c: (round(v[0], 3), round(v[1], 3), v[2], round(math.degrees(v[3]), 1), round(v[4], 3)) for c, v in truth['cubes'].items()}), flush=True)
     return cubes, truth
 
 
@@ -247,6 +257,8 @@ class SortMission:
             self.dlog = open(log_path.replace('.csv', '') + '_det.csv', 'w', encoding='utf-8')
             self.dlog.write('t,state,color,x,y,size,area,kind,true_x,true_y,sat\n')
         self.finished_t = None
+        self.eval = None
+        self.reset_hold = False
 
     # ------------------------------------------------------------ 준비
     def calibrate(self):
@@ -261,9 +273,86 @@ class SortMission:
         self.det = Detector(self.cv2, self.maps, self.pin[0], self.pin[1], self.pin[2], R_rc, p_rc)
         jy = float(self.robot.get_joint_positions()[self.idx['arm_yaw_joint']])
         print(f'[sort] camera extrinsic (base frame, arm yaw {jy:+.3f}): pos={np.round(p_rc, 4).tolist()}', flush=True)
-        if self.truth.get('test') is not None:  # 팔 동작 시험: 큐브 위치를 정답으로 주고 바로 멈춤 상태에서 시작
+        if self.truth.get('eval'):
+            self.eval = dict(n=self.truth['eval'], i=0, rng=np.random.default_rng(int(self.a.seed) + 7000), rows=[], trial=None)
+            self.state = 'EVAL_IDLE'
+        elif self.truth.get('test') is not None:  # 팔 동작 시험: 큐브 위치를 정답으로 주고 바로 멈춤 상태에서 시작
             self.track = dict(kind='cube', color='red', xy=self._true_robot(self.truth['cubes']['red'][:2]), n=99, last=0, first=0)
             self.state = 'STOPPING'
+
+    # ------------------------------------------------------------ 자동 평가 (eval:N)
+    def _eval_start(self, t):
+        """로봇을 출발점에 되돌리고 큐브를 무작위 위치·각도에 놓는다. 처음 추정 위치 = 정답 + 2 cm 잡음
+        (달리면서 본 위치 오차를 흉내, 실제 주행에서 2~3 cm). 그 뒤는 미션과 똑같이 카메라로 다시 보고 집는다."""
+        E = self.eval
+        rng = E['rng']
+        lat, dx, yaw = rng.uniform(0.12, 0.30), rng.uniform(-0.05, 0.10), rng.uniform(-45, 45)
+        sx, sy, syaw = self.truth['start']
+        self.robot.set_world_pose(np.array([sx, sy, 0.004]), _quat_z(syaw))
+        self.robot.set_linear_velocity(np.zeros(3))
+        self.robot.set_angular_velocity(np.zeros(3))
+        jp = np.array(self.robot.get_joint_positions(), float)
+        for j, q in zip(self.ik.JOINTS, self.drive_q):
+            jp[self.idx[j]] = q
+            self.targets[j] = float(q)
+        for j in self.GJ:
+            jp[self.idx[j]] = self.GO
+            self.targets[j] = self.GO
+        self.robot.set_joint_positions(jp)
+        self.robot.set_joint_velocities(np.zeros(len(jp)))
+        self.arm_q = self.drive_q.copy()
+        cx, cy = _rel_to_world((sx, sy, syaw), (ARM_AXIS_X + 0.02 + dx, lat))
+        cube = dict(self.cubes)['red']
+        cube.set_world_pose(np.array([cx, cy, CUBE / 2 + 0.002]), _quat_z(syaw + math.radians(yaw)))
+        cube.set_linear_velocity(np.zeros(3))
+        cube.set_angular_velocity(np.zeros(3))
+        self.truth['cubes']['red'] = (cx, cy, 'eval')
+        self.odom = NominalOdom(self.a)
+        if self.real is not None:
+            self.real.set_motors(0.0, 0.0)
+            self.real.vl = self.real.vr = 0.0
+        self.reset_hold = True
+        est = np.array([ARM_AXIS_X + 0.02 + dx, lat]) + rng.normal(0, 0.02, 2)
+        self.track = dict(kind='cube', color='red', xy=est, n=99, last=t, first=t)
+        self.carry, self.pending_check, self.plan, self.goal_q = None, None, [], None
+        self.state, self.state_t = 'STOPPING', t + 1.0
+        E['trial'] = dict(i=E['i'], lat=lat, dx=dx, yaw=yaw, t0=t, ev0=len(self.events))
+        print(f'[eval] trial {E["i"]}: lat={lat:.3f} dx={dx:+.3f} yaw={yaw:+.1f}deg', flush=True)
+
+    def _eval_check(self, t):
+        E = self.eval
+        tr = E['trial']
+        evs = [e[1] for e in self.events[tr['ev0']:]]
+        outcome = None
+        if 'result' in evs:
+            outcome = 'success' if self.done_cubes and self.done_cubes[-1][1] else 'drop_miss'
+        elif t - tr['t0'] > 90:
+            outcome = 'timeout'
+        elif self.state == 'DRIVE' and 'release' not in evs:
+            outcome = 'lost' if 'lost_cube' in evs else ('grasp' if 'pick_failed' in evs else 'other')
+        if outcome is None:
+            return
+        cp, _ = dict(self.cubes)['red'].get_world_pose()
+        row = dict(trial=tr['i'], lat=tr['lat'], dx=tr['dx'], yaw=tr['yaw'], outcome=outcome, time=t - tr['t0'],
+                   tries=evs.count('pick_failed') + (1 if 'carrying' in evs else 0), adjusts=evs.count('adjust'),
+                   slipped=evs.count('slipped'), cube_x=float(cp[0]), cube_y=float(cp[1]))
+        E['rows'].append(row)
+        print(f'[eval] trial {tr["i"]} -> {outcome} ({row["time"]:.1f}s, tries={row["tries"]}, adjusts={row["adjusts"]})', flush=True)
+        if self.log:
+            if 'eval_head' not in E:
+                self.log_eval = open(self.log.name.replace('.csv', '') + '_eval.csv', 'w', encoding='utf-8')
+                self.log_eval.write(','.join(row) + '\n')
+                E['eval_head'] = True
+            self.log_eval.write(','.join(f'{v:.4f}' if isinstance(v, float) else str(v) for v in row.values()) + '\n')
+            self.log_eval.flush()
+        E['i'] += 1
+        E['trial'] = None
+        self.done_cubes = []
+        if E['i'] >= E['n']:
+            ok = sum(r['outcome'] == 'success' for r in E['rows'])
+            print(f'[eval] DONE {ok}/{len(E["rows"])} success', flush=True)
+            self.finished_t = t
+        self.state = 'EVAL_IDLE'
 
     def _true_robot(self, wxy):
         rp, rq = self.robot.get_world_pose()
@@ -417,6 +506,16 @@ class SortMission:
 
         if self.pending_check and t >= self.pending_check[0]:
             self._result(t)
+        if self.eval is not None:
+            if self.eval['trial'] is not None:
+                self._eval_check(t)
+            if self.state == 'EVAL_IDLE' and self.finished_t is None:
+                self._eval_start(t)
+            if self.state in ('DRIVE', 'EVAL_IDLE'):  # 평가에서는 주행하지 않음
+                if self.real is not None:
+                    self.real.set_motors(0.0, 0.0)
+                self.odom.step(t, (0.0, 0.0), dt)
+                return self.real.twist(dt) if self.real is not None else (0.0, 0.0)
 
         if self.state == 'DRIVE':
             if self.real is not None:
@@ -460,7 +559,7 @@ class SortMission:
         self._event(t, 'result', col, detail=f'in_bin={inside[0] if inside else "none"} correct={inside == [col]} cube={np.round(cp, 3).tolist()}')
         self.done_cubes.append((col, inside == [col]))
         self.pending_check = None
-        if len(self.done_cubes) == len(self.cubes):
+        if len(self.done_cubes) == len(self.cubes) and self.eval is None:
             self.finished_t = t
 
     def _log_dets(self, t, dets):
@@ -705,7 +804,7 @@ class SortMission:
         s = {'DRIVE': 'DRIVE (line following)' + (f' -> carrying {self.carry.upper()} to its bin' if self.carry else ' -> looking for cubes'),
              'STOPPING': 'STOP', 'ADJUST': 'ADJUST position (odometry)', 'TURN': 'TURN camera/arm to target', 'LOOK': 'LOOK (side view refine)',
              'PICK': f'PICK {self.track["color"].upper() if self.track else ""}',
-             'DROP': f'DROP into {self.carry.upper() if self.carry else ""} bin', 'RECOVER': 'PICK FAILED -> resume'}[self.state]
+             'DROP': f'DROP into {self.carry.upper() if self.carry else ""} bin', 'RECOVER': 'PICK FAILED -> resume', 'EVAL_IDLE': 'EVAL reset'}[self.state]
         ok = sum(1 for _, v in self.done_cubes if v)
         return f'{s} | sorted {ok}/{len(self.cubes)}'
 
