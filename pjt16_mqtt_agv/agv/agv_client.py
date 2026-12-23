@@ -409,7 +409,7 @@ class Agv(object):
             if cmd in ("stop", "mode_manual"):
                 self.pick.stop()         # 팔을 그 자리에 멈춘다 (아래에서 바퀴도 정지)
                 self.auto.disable()
-            else:
+            elif cmd != "mode_auto" or args.get("tune", "0") != "1":
                 self.report(cmd, t, 0, "집는 중에는 사용 불가, 정지를 먼저 누르세요")
                 return
         elif self.pick and self.pick.away and (cmd == "camera_init" or cmd == "mode_auto" and args.get("pick", "0") != "1"):
@@ -440,6 +440,23 @@ class Agv(object):
                 return
             if self.auto.error:
                 self.report(cmd, t, 0, "자동 주행 불가: %s" % self.auto.error)
+                return
+            if args.get("tune", "0") == "1":        # 달리는 중에 속도와 조향만 바꾸기. 멈춰 있으면 출발하지 않는다
+                try:
+                    v = [float(args[k]) for k in ("speed", "gain", "trim")]
+                except (KeyError, ValueError):
+                    self.report(cmd, t, 0, "arg_string 값 오류")
+                    return
+                if self.pick is not None and self.pick.busy and self.pick.driving:
+                    self.pick.tune(*v)
+                    v[0] = self.pick.run[0]
+                elif self.auto.enabled and not self.auto.paused and not self.manual_mode:
+                    self.auto.tune(*(v + [args.get("cone", "0") == "1"]))
+                    v[0] = self.auto.speed
+                else:
+                    self.report(cmd, t, 0, "달리는 중이 아니라서 다음 출발부터 적용")
+                    return
+                self.report(cmd, t, 1, "속도 %.2f, 조향 %.2f 로 바꿈" % (v[0], v[1]))
                 return
             if args.get("pick", "0") == "1":
                 if args.get("cone", "0") == "1":

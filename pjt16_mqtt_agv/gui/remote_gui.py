@@ -44,7 +44,8 @@ COL_LABELS = {"cpu_temp": "CPU℃", "gpu_temp": "GPU℃", "wifi_dbm": "Wi-Fi dBm
 
 COLORS = (("red", "빨강", "#d32f2f"), ("green", "초록", "#2e7d32"), ("blue", "파랑", "#1565c0"))
 BOTH_READY = False         # 트래픽콘 우회와 픽앤플레이스를 같이 켠 주행. JETANK 쪽이 준비되면 True 로 (agv_client.py 의 거절도 함께 풀 것)
-AUTO_RANGE, PICK_RANGE = (0.05, 0.35), (0.12, 0.20)      # 자동 속도 범위, 픽앤플레이스 때의 범위 (drive_pick.py 의 제한과 같게)
+AUTO_RANGE, PICK_RANGE = (0.05, 0.35), (0.12, 0.35)      # 자동 속도 범위, 픽앤플레이스 때의 범위 (drive_pick.py 의 제한과 같게)
+LINK_POW = 0.8           # 연동: 조향 강도 = 비율 x 속도^0.8 (실물에서 잘 된 0.18:0.10 과 0.30:0.15 를 지난다)
 STYLE = """
 QWidget#root{background:#f3f5f8;}
 QFrame#card{background:white;border:1px solid #d9dee6;border-radius:8px;}
@@ -485,13 +486,13 @@ class RemoteController(QtWidgets.QMainWindow):
         s.addWidget(self.sp_gain, 1, 1)
         s.addWidget(self._text("클수록 모퉁이에서 급하게 꺾음"), 1, 2)
         s.setColumnStretch(2, 1)
-        self.ck_link = QtWidgets.QCheckBox("속도와 조향 강도를 같은 비율로 함께 바꾸기")
+        self.ck_link = QtWidgets.QCheckBox("속도를 바꾸면 조향 강도도 알맞게 함께 바꾸기")
         self.ck_link.setChecked(True)
         self.ck_link.setFocusPolicy(Qt.NoFocus)
-        self.ck_link.setToolTip("켜면 하나를 바꿀 때 다른 하나도 같은 비율로 바뀝니다. 끄면 따로 바꿀 수 있고, 다시 켜면 그때의 비율을 지킵니다")
+        self.ck_link.setToolTip("켜면 하나를 바꿀 때 다른 하나도 함께 바뀝니다 (속도 0.18 이면 조향 0.10, 0.30 이면 0.15). 끄면 따로 바꿀 수 있고, 다시 켜면 그때 값을 기준으로 바뀝니다")
         s.addWidget(self.ck_link, 2, 0, 1, 3)
         v.addWidget(self._card(s))
-        self.ratio, self.line_speed = self.sp_gain.value() / self.sp_auto.value(), None
+        self.ratio = self.sp_gain.value() / self.sp_auto.value() ** LINK_POW
 
         v.addStretch(1)
         go = QtWidgets.QHBoxLayout()
@@ -559,34 +560,26 @@ class RemoteController(QtWidgets.QMainWindow):
         self.refresh_auto()
 
     def pick_toggled(self, on):
-        """픽앤플레이스는 천천히 달려야 해서 속도 범위가 좁다. 끄면 전에 쓰던 속도로 돌아간다"""
-        lo, hi = PICK_RANGE if on else AUTO_RANGE
-        if on:
-            self.line_speed = (self.sp_auto.value(), self.sp_gain.value())
-        self.sp_auto.setRange(lo, hi)
-        if not on and self.line_speed:
-            if self.ck_link.isChecked():
-                self.sp_auto.setValue(self.line_speed[0])
-            elif self.sp_auto.value() == PICK_RANGE[1]:
-                self.sp_auto.setValue(max(PICK_RANGE[1], self.line_speed[0]))
+        self.sp_auto.setRange(*(PICK_RANGE if on else AUTO_RANGE))
         self.refresh_auto()
 
     def link_changed(self, on):
         if on:
-            self.ratio = self.sp_gain.value() / self.sp_auto.value()
+            self.ratio = self.sp_gain.value() / self.sp_auto.value() ** LINK_POW
 
     def speed_changed(self, by_speed):
-        """연동: 하나를 바꾸면 다른 하나도 같은 비율로"""
+        """연동: 하나를 바꾸면 다른 하나도 알맞게"""
         if self.ck_link.isChecked():
             for sp in (self.sp_auto, self.sp_gain):
                 sp.blockSignals(True)
             if not by_speed:
-                self.sp_auto.setValue(self.sp_gain.value() / self.ratio)
-            want = self.sp_auto.value() * self.ratio
+                self.sp_auto.setValue((self.sp_gain.value() / self.ratio) ** (1 / LINK_POW))
+            want = self.sp_auto.value() ** LINK_POW * self.ratio
             if by_speed or abs(self.sp_gain.value() - want) > 0.0101:      # 속도가 끝까지 갔으면 조향도 거기서 멈춘다
                 self.sp_gain.setValue(want)
             for sp in (self.sp_auto, self.sp_gain):
                 sp.blockSignals(False)
+        self.refresh_auto()
         self.tune_timer.start(400)
 
     def refresh_auto(self):
@@ -596,7 +589,10 @@ class RemoteController(QtWidgets.QMainWindow):
         for k, b in self.bt_color.items():
             b.set_mark("" if k not in self.order else str(self.order.index(k) + 1) if seq else "✓")
         self.color_card.setVisible(pick)
-        self.lb_range.setText("픽앤플레이스 때는 %.2f~%.2f 만 됨" % PICK_RANGE if pick else "클수록 빨리 달림 (%.2f~%.2f)" % AUTO_RANGE)
+        fast = self.sp_auto.value() > (0.201 if pick else 0.301)      # 실물에서 아직 달려 보지 않은 속도
+        self.lb_range.setText(("%s까지 실물 확인, 처음엔 지켜보세요" % ("0.20" if pick else "0.30")) if fast else
+                              "큐브·수거함 앞에서는 0.20 으로 줄임" if pick else "클수록 빨리 달림 (%.2f~%.2f)" % AUTO_RANGE)
+        self.lb_range.setStyleSheet("color:#b45309;" if fast else "")
         ok = True
         if cone and pick and not BOTH_READY:
             ok, txt = False, "두 가지를 함께 하는 주행은 준비 중입니다. 하나만 켜 주세요."
@@ -619,7 +615,7 @@ class RemoteController(QtWidgets.QMainWindow):
         self.btn_go.setText("하는 중" if run else "출발")
         self.ck_pick.setEnabled(not run)                      # 달리는 중에는 정지한 뒤에 바꾼다
         self.ck_cone.setEnabled(not self.pick_on)
-        for w in [self.rb_seen, self.rb_order, self.sp_auto, self.sp_gain, self.ck_link, self.sp_trim, self.btn_reset] + \
+        for w in [self.rb_seen, self.rb_order, self.btn_reset] + \
                 list(self.bt_color.values()) + list(self.sp_pick.values()):
             w.setEnabled(not self.pick_on)
 
@@ -829,9 +825,9 @@ class RemoteController(QtWidgets.QMainWindow):
         self.send_cmd("mode_auto", arg, "출발: %s, 속도 %.2f, 조향 강도 %.2f" % (what, self.sp_auto.value(), self.sp_gain.value()))
 
     def apply_tuning(self):
-        if self.auto_on and not self.pick_on:      # 실제로 달리는 중일 때만 (정지 상태에서 값만 바꿔 출발하는 일 방지)
-            self.send_cmd("mode_auto", self.auto_args(), "주행 중 설정 변경: 속도 %.2f, 조향 강도 %.2f, 트래픽콘 우회 %s" % (
-                self.sp_auto.value(), self.sp_gain.value(), "켬" if self.ck_cone.isChecked() else "끔"))
+        if self.auto_on or self.pick_on:           # tune=1 은 값만 바꾼다. 멈춰 있으면 JETANK 가 출발하지 않고 거부한다
+            self.send_cmd("mode_auto", self.auto_args() + ";tune=1", "주행 중 설정 변경: 속도 %.2f, 조향 강도 %.2f%s" % (
+                self.sp_auto.value(), self.sp_gain.value(), "" if self.pick_on else ", 트래픽콘 우회 %s" % ("켬" if self.ck_cone.isChecked() else "끔")))
 
     def send_cmd(self, cmd, arg="", note=""):
         if cmd != "mode_auto":

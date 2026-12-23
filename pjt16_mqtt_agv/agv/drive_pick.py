@@ -25,7 +25,8 @@ TURN, TURN_W = 0.28, 1.5   # 제자리에서 돌 때의 바퀴 속도, 속도 1.
 TURN_IN = (40.0, 55.0)     # 큐브가 멀면 차체를 큐브 쪽으로 돌리는 각도 (옆 20cm 까지, 그보다 멀 때)
 TURN_STEP = 35.0           # 한 번에 도는 각도. 바닥에 따라 도는 양이 달라서, 나눠 돌며 큐브를 다시 본다
 ALIGN = 10.0               # 큐브가 이보다 많이 돌아가 있으면(도) 면을 마주 보는 자리로 옮겨서 집는다
-SPEED_MAX = 0.20           # 찾으면서 달릴 때의 최고 속도
+SPEED_MAX = 0.35           # 찾으면서 달릴 때의 최고 속도
+SLOW, SLOW_AT = 0.20, 0.26 # 물체가 이만큼(m) 앞까지 오면 이 속도로 줄인다 (실물에서 확인한 속도. 지나치지 않고 옆에 서기 위해)
 FAR = {"cube": 0.34, "bin": 0.40}                 # 옆으로 이보다 멀면 다가가지 않는다
 BIN_SIDE = 0.075           # 매트 위치를 모를 때, 옆으로 이보다 가까운 수거함은 매트의 색 칸으로 본다
 # 매트의 색 칸 자리 (x 최소, 최대, y 최소, 최대). 물체로 본 것이 여기 있으면 칸을 잘못 본 것
@@ -277,13 +278,21 @@ class DrivePick(PickPlace):
             return "팔이 이미 움직이는 중 (정지 후 다시 누르세요)"
         self.size = max(0.015, min(0.05, size))
         self.dx, self.dz, self.aim_only = max(-0.04, min(0.04, dx)), max(-0.03, min(0.04, dz)), False
-        self.run = (max(0.12, min(SPEED_MAX, speed)), gain, trim)
+        self.tune(speed, gain, trim)
         self.want = None
         self.colors = tuple(c for c in ORDER if c in colors.split(",")) or ORDER
         if prio:
             self.colors = tuple(sorted(self.colors, key=lambda c: colors.split(",").index(c) if c in colors.split(",") else 9))
         self.prio = bool(prio) and len(self.colors) > 1
         return self._launch(self._tour)
+
+    def tune(self, speed, gain, trim):
+        """이동 속도와 조향. 달리는 중에 바꿔도 바로 쓰인다"""
+        self.run = (max(0.12, min(SPEED_MAX, speed)), gain, trim)
+
+    def _pace(self, w):
+        """지금 달릴 속도: 화면에서 정한 값, 물체가 가까우면 줄인다"""
+        return min(self.run[0], SLOW) if w.t and w.t[1] < SLOW_AT else self.run[0]
 
     # ------------------------------------------------------------ 통신 끊김
     def _link(self):
@@ -466,7 +475,8 @@ class DrivePick(PickPlace):
         self._sleep(0.3)
         lap = LAP / 2 if (self.moved_any or self.prio) and kind == "cube" else LAP           # 하나라도 옮긴 뒤에는 한 바퀴만 더 찾아본다
         want = (color,) if isinstance(color, str) else tuple(color)
-        w, sp = Watch(kind, color, self.drive[1]), self.run[0]
+        w = Watch(kind, color, self.drive[1])
+        sp = self.run[0]
         last, told, odo, seen_at, zone, t_pose, q, checked = None, False, 0.0, 0.0, "", 0.0, None, []
         self.auto.enable(sp, self.run[1], False, self.run[2])
         tp = on_mat = time.time()
@@ -482,6 +492,8 @@ class DrivePick(PickPlace):
                 w.moved(step, -K_W * (getattr(self.auto, "steer", STEER_ZERO) - STEER_ZERO) * (now - tp))
                 odo += step
                 tp = now
+                sp = self._pace(w)
+                self.auto.tune(sp, self.run[1], self.run[2])
                 if w.t is None:
                     told = False
                 z = zone

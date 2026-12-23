@@ -76,7 +76,7 @@ BROKER_HOST = "172.20.10.7"   # Raspberry Pi5 (mosquitto)
 BROKER_PORT = 1883
 KEEPALIVE = 10
 
-AGV_VER = 2                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
+AGV_VER = 3                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
 TOPIC_COMMAND = "agv/command"
 TOPIC_SENSING = "agv/sensing"
 TOPIC_STATUS = "agv/status"     # AGV online/offline (LWT)
@@ -845,7 +845,7 @@ ON_PATH = 0.055                # 콘이 선에서 이 거리 안이면 그 길�
 LOOK_AHEAD = 0.09
 BACK_X, BACK_SEC = 0.33, 1.5    # 갈림길을 지나쳐 섰으면 카메라가 여기 올 때까지 물러난 뒤 꺾는다. BACK_SEC: 계산한 시간에 더하는 여유
 STEER_MAX = 0.95               # 속도 대비 최대 조향
-DIAG_SPEED = 0.22              # 사선에서의 최고 속도
+DIAG_SPEED = 0.35              # 사선에서의 최고 속도
 LOST_SEC = 1.0                 # 사선에서 위치를 이만큼 잃으면 정지
 NEAR_F, NEAR_R = 0.24, 0.06    # 바로 앞 콘이면 정지 (갈림길을 못 알아본 경우 포함)
 BOX_R, BOX_H = 0.022, 0.068      # GUI 에 그릴 콘 상자 크기 (받침 반폭, 높이). 판단에는 쓰지 않음
@@ -1368,6 +1368,12 @@ class AutoDriver(object):
         self.line_t = time.time()
         self.told = "주행 중"
         self.enabled = True
+
+    def tune(self, speed, gain, trim, cone=None):
+        """달리는 중에 속도와 조향만 바꾼다 (멈춰 있을 때 불러도 출발하지 않는다)"""
+        self.speed, self.gain, self.trim = max(0.0, min(MAX_SPEED, speed)), max(0.02, min(0.4, gain)), max(-0.4, min(0.4, trim))
+        if cone is not None:
+            self.cone = bool(cone)
 
     def disable(self):
         with self.lk:
@@ -2007,7 +2013,7 @@ class Agv(object):
             if cmd in ("stop", "mode_manual"):
                 self.pick.stop()         # 팔을 그 자리에 멈춘다 (아래에서 바퀴도 정지)
                 self.auto.disable()
-            else:
+            elif cmd != "mode_auto" or args.get("tune", "0") != "1":
                 self.report(cmd, t, 0, "집는 중에는 사용 불가, 정지를 먼저 누르세요")
                 return
         elif self.pick and self.pick.away and (cmd == "camera_init" or cmd == "mode_auto" and args.get("pick", "0") != "1"):
@@ -2038,6 +2044,23 @@ class Agv(object):
                 return
             if self.auto.error:
                 self.report(cmd, t, 0, "자동 주행 불가: %s" % self.auto.error)
+                return
+            if args.get("tune", "0") == "1":        # 달리는 중에 속도와 조향만 바꾸기. 멈춰 있으면 출발하지 않는다
+                try:
+                    v = [float(args[k]) for k in ("speed", "gain", "trim")]
+                except (KeyError, ValueError):
+                    self.report(cmd, t, 0, "arg_string 값 오류")
+                    return
+                if self.pick is not None and self.pick.busy and self.pick.driving:
+                    self.pick.tune(*v)
+                    v[0] = self.pick.run[0]
+                elif self.auto.enabled and not self.auto.paused and not self.manual_mode:
+                    self.auto.tune(*(v + [args.get("cone", "0") == "1"]))
+                    v[0] = self.auto.speed
+                else:
+                    self.report(cmd, t, 0, "달리는 중이 아니라서 다음 출발부터 적용")
+                    return
+                self.report(cmd, t, 1, "속도 %.2f, 조향 %.2f 로 바꿈" % (v[0], v[1]))
                 return
             if args.get("pick", "0") == "1":
                 if args.get("cone", "0") == "1":

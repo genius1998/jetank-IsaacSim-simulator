@@ -167,6 +167,12 @@ class AutoDriver(object):
         self.told = "주행 중"
         self.enabled = True
 
+    def tune(self, speed, gain, trim, cone=None):
+        """달리는 중에 속도와 조향만 바꾼다 (멈춰 있을 때 불러도 출발하지 않는다)"""
+        self.speed, self.gain, self.trim = max(0.0, min(MAX_SPEED, speed)), max(0.02, min(0.4, gain)), max(-0.4, min(0.4, trim))
+        if cone is not None:
+            self.cone = bool(cone)
+
     def disable(self):
         with self.lk:
             self.enabled = False

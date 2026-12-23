@@ -20,7 +20,7 @@ BROKER_HOST = "172.20.10.7"   # Raspberry Pi5 (mosquitto)
 BROKER_PORT = 1883
 KEEPALIVE = 10
 
-AGV_VER = 2                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
+AGV_VER = 3                    # JETANK 프로그램 판 번호. GUI 는 이보다 낮으면 자동 출발을 막는다
 TOPIC_COMMAND = "agv/command"
 TOPIC_SENSING = "agv/sensing"
 TOPIC_STATUS = "agv/status"     # AGV online/offline (LWT)
