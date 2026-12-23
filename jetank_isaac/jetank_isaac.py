@@ -883,6 +883,8 @@ def main():
             bgr = rgba_to_bgr(onboard.get_rgba())
             if bgr is not None and bgr.shape[0] == PIN_H:
                 v_, w_ = sort.step(t, frame_i, onboard_fish(bgr))
+                if sort.reset_hold:  # 평가: 로봇을 출발점으로 옮겼으면 붙잡을 위치도 새로
+                    hold, sort.reset_hold = None, False
                 if sort.state != 'DRIVE' and abs(v_) < 1e-3 and abs(w_) < 1e-3:
                     # 멈춰서 팔을 움직이는 동안: 실물 궤도는 바닥 마찰로 버티지만 이 시뮬은 차체 마찰 0 (slick_body)
                     # 이라 팔 반동에 차체가 밀린다 (실측 2~3 cm) → 멈춘 자리를 붙잡는다 (= 궤도 정지 마찰)
