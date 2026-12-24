@@ -24,22 +24,14 @@ Jetson Nano 로봇 **Waveshare JETANK** 가 카메라 하나로 선을 따라 �
 | 3 | [픽앤플레이스](#3-픽앤플레이스) | 달리면서 큐브를 찾아 집고, 같은 색 수거함에 담음 |
 | 4 | [GUI](#4-gui-조작-화면) | 할 일, 색, 순서, 속도를 고르고 카메라와 진행 상황을 봄 |
 | 5 | [그 밖의 기능](#5-그-밖에-구현한-기능) | 통신, 안전 정지, 센서, 클라우드 기록, 웹 화면 |
-| 6 | [시뮬레이션](#6-시뮬레이션) | 가상환경에서 학습하고 시험 |
+| 6 | [AI 모델과 개선 전후](#6-ai-모델과-개선-전후) | 신경망 3개의 역할과 학습 전후 비교 |
+| 7 | [시뮬레이션](#7-시뮬레이션) | 가상환경에서 학습하고 시험 |
 
 ## 전체 구성
 
-```mermaid
-flowchart LR
-  GUI["Qt 조작 화면<br/>(라즈베리파이 5 / PC)"] -- "명령" --> B["MQTT 브로커<br/>(라즈베리파이 5)"]
-  B -- "명령" --> J["JETANK (Jetson Nano)<br/>주행 · 콘 우회 · 픽앤플레이스"]
-  J -- "센서 · 카메라 · 진행 기록" --> B
-  B --> GUI
-  GUI -- "명령 · 센서 기록" --> F["Firestore"]
-  F --> W["웹 대시보드"]
-  S["Isaac Sim (노트북)"] -- "학습한 주행 모델" --> J
-```
+![시스템 다이어그램. Qt 화면과 브로커가 있는 라즈베리파이, JETANK, Firestore, 웹 대시보드, Isaac Sim 의 연결](docs/media/final/system_diagram.png)
 
-판단은 모두 JETANK 안에서 합니다. GUI 는 명령을 보내고 결과를 보여 줍니다.
+판단은 모두 JETANK 안에서 합니다. GUI 는 명령을 보내고 결과를 보여 줍니다. GUI 는 PC 에서도 실행할 수 있습니다.
 
 | 폴더 | 내용 |
 |---|---|
@@ -57,10 +49,9 @@ flowchart LR
 
 ### 어떻게 달리나
 
-```mermaid
-flowchart LR
-  A["카메라 화면"] --> B["선 찾기<br/>LineSegNet"] --> C["필요 없는 조각 지우기"] --> D["꺾을 각도 계산<br/>MaskSteerNet"] --> E["좌우 바퀴 속도"]
-```
+![자율주행 5단계와 스스로 멈추는 경우](docs/media/final/feature_line_following.png)
+
+왼쪽 아래의 그림자 비교 화면은 시뮬레이션입니다.
 
 1. **선 찾기:** 첫 번째 신경망(LineSegNet)이 화면에서 선인 부분만 칠한 그림을 만듭니다.
 2. **조각 지우기:** 로봇 바로 앞까지 이어진 선만 남깁니다. 매트 가장자리, 그림자, 멀리 있는 물건을 선으로 잘못 본 조각이 여기서 빠집니다.
@@ -95,11 +86,7 @@ JETANK 에서 화면 한 장을 계산하는 데 약 0.12초가 걸립니다. �
 
 노란 칸 갈림길에서 원래 길에 콘이 있으면 **사선 길**로 돌아가고, 없으면 그대로 갑니다. 코드는 [`diag_route.py`](pjt16_mqtt_agv/agv/diag_route.py) 와 [`cone_avoid.py`](pjt16_mqtt_agv/agv/cone_avoid.py) 입니다.
 
-<img src="docs/media/final/map_detour.png" width="420" alt="매트 지도. 파란 상자는 멈춰서 콘을 확인하는 곳, 빨간 선은 원래 길, 초록 선은 우회 길">
-
-파란 상자는 멈춰서 콘을 확인하는 곳, 빨간 선은 원래 길, 초록 선은 우회할 때 로봇이 가는 길입니다.
-
-![갈림길에서 콘을 확인하고 사선 길로 돌아가는 실물 JETANK 의 카메라 화면](docs/media/final/real_cone.jpg)
+![콘 우회 지도와 3단계. 파란 상자는 멈춰서 콘을 확인하는 곳, 빨간 선은 원래 길, 초록 선은 우회 길](docs/media/final/feature_cone_detour.png)
 
 ### 어떻게 피하나
 
@@ -132,6 +119,8 @@ JETANK 에서 화면 한 장을 계산하는 데 약 0.12초가 걸립니다. �
 ## 3. 픽앤플레이스
 
 선을 따라 달리면서 큐브(한 변 3 cm)를 찾아 집고, 같은 색 수거함에 담습니다. 남은 색이 없을 때까지 되풀이합니다.
+
+![픽앤플레이스 4단계: 찾기, 맞추기, 집기, 담기](docs/media/final/feature_pick_and_place.png)
 
 | 코드 | 맡은 일 |
 |---|---|
@@ -245,13 +234,38 @@ PC 와 라즈베리파이에서 같은 코드로 돌아가는 Qt 화면입니다
 
 **클라우드 기록과 웹 화면:** 명령과 센서 값을 Firestore 에 저장하고, 웹 대시보드(Node.js, Vue, Chart.js)에서 온도와 Wi-Fi 변화, 명령 횟수를 봅니다. 키가 없으면 이 기능만 꺼지고 나머지는 그대로 동작합니다. ([`cloud_db.py`](pjt16_mqtt_agv/common/cloud_db.py), [`web/`](pjt16_mqtt_agv/web/))
 
+![웹 대시보드: 온도와 Wi-Fi 변화, 명령별 횟수, 최근 명령과 센서 기록](docs/media/final/web_dashboard.png)
+
+12월 23일 실물 주행 기록을 Firestore 에서 읽어 보여 주는 화면입니다. 이 화면에는 최근 명령 100건과 센서 기록 60건이 나옵니다. 12월 21~23일에 저장된 기록은 명령 401건, 센서 7,161건이며, 21일 기록에는 로봇 없이 시험한 값도 섞여 있습니다.
+
 **로봇 없이 시험:** `--sim` 을 붙이면 PC 에서 가짜 로봇으로 GUI 와 통신을 시험할 수 있습니다.
 
 **파일 하나로 배포:** 주행 코드를 파일 하나로 묶어 JETANK 에 올립니다. ([`build_bundle.py`](pjt16_mqtt_agv/jetank_upload/build_bundle.py)) 집기 코드 4개는 따로 올리며, 바뀌면 프로그램을 다시 켜지 않아도 새로 읽습니다.
 
 ---
 
-## 6. 시뮬레이션
+## 6. AI 모델과 개선 전후
+
+![신경망 3개의 역할, 학습 자료, 결과](docs/media/final/ai_models.png)
+
+- 조명 7종 완주는 시뮬레이션 결과입니다.
+- 콘 모델의 "16장 중 14장"은 학습에 쓰지 않은 실물 화면으로 확인한 값입니다. 학습 화면의 배경은 실물 화면과 가상 화면을 섞어 썼습니다.
+
+### 선에서 벗어난 거리: 17.0 cm → 0.72 cm
+
+AI(Claude)와 함께 학습 방법을 바꾸기 전과 후를 같은 시뮬레이션 코스에서 비교했습니다. 첫 모델은 실물 사진으로 학습한 것이고, 실물 매트에서는 주행했습니다.
+
+![AI 사용 전후의 선 이탈 비교](docs/media/final/before_after_line_error.png)
+
+### 조명 변화: 7종 중 2종 완주 → 7종 모두 완주
+
+시뮬레이션에서 조명마다 두 바퀴씩 달린 결과입니다.
+
+![조명 7종의 개선 전후 비교](docs/media/final/before_after_lighting.png)
+
+---
+
+## 7. 시뮬레이션
 
 실물에 올리기 전에 Isaac Sim 5.1 에서 같은 매트와 로봇으로 학습하고 시험했습니다.
 
@@ -261,7 +275,7 @@ PC 와 라즈베리파이에서 같은 코드로 돌아가는 Qt 화면입니다
 
 | 주제 | 결과 | 기록 |
 |---|---|---|
-| 선 따라가기 | 평균 이탈 17 cm → 0.73 cm | [ROAD_FOLLOWING](docs/ROAD_FOLLOWING.md) |
+| 선 따라가기 | 평균 이탈 17.0 cm → 0.72 cm | [ROAD_FOLLOWING](docs/ROAD_FOLLOWING.md) |
 | 콘 회피 (샛길 방식) | 24바퀴 동안 콘 충돌 0 | [CONE_AVOIDANCE](docs/CONE_AVOIDANCE.md) |
 | 조명 변화 | 7종 모두 완주 | [LIGHTING_ROBUST](docs/LIGHTING_ROBUST.md) |
 | 방해 요소 | 모두 넣고 두 바퀴 완주 | [REAL_ENV_DISTURB](docs/REAL_ENV_DISTURB.md) |
@@ -295,6 +309,10 @@ python3 agv_client_jetank.py --broker <브로커 IP>
 `[AUTO] 준비 완료` 가 나오면 GUI 에서 `출발` 을 누를 수 있습니다. 처음에는 속도 0.18 로 시험하세요.
 
 로봇 없이 시험하려면 PC 에서 `python agv/agv_client.py --sim --broker <브로커 IP>` 를 실행합니다. 배포 스크립트와 날짜별 변경 기록은 [`pjt16_mqtt_agv/README.md`](pjt16_mqtt_agv/README.md) 에 있습니다.
+
+## 일정
+
+![11월 28일부터 12월 24일까지의 일정](docs/media/final/schedule_gantt.png)
 
 ## 남은 문제
 
